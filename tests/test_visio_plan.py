@@ -1,0 +1,395 @@
+"""From a Visio design page to a vccflow plan (visio_plan.convert), and the plan/mapping API (plan_admin)."""
+
+from unittest.mock import MagicMock
+
+import pytest
+
+from vccflow import importer, visio, visio_plan
+from vccflow.config import Account
+from vccflow.plan_admin import PlanAdmin, PlanAdminError, merge_properties
+from vccflow.visio import Page, Shape
+
+COLOUR = {t: c for c, t in visio.VIESSMANN_COLOURS.items()}
+
+
+class Drawing:
+    """A page built shape by shape: applets by type, boxes, connectors."""
+
+    def __init__(self):
+        self.shapes, self.connectors, self.n = {}, [], 0
+
+    def add(self, text, x, y, fill=None, w=2.0, h=1.0):
+        self.n += 1
+        self.shapes[str(self.n)] = Shape(str(self.n), text, fill, x, y, w, h)
+        return str(self.n)
+
+    def applet(self, kind, name, x, y, *boxes):
+        sid = self.add(name, x, y, COLOUR.get(kind, kind))
+        for i, text in enumerate(boxes):  # boxes side by side just below the applet
+            self.add(text, x + i * 2.05, y - 1.05, None, 2.0, 1.0)
+        return sid
+
+    def link(self, a, b, label=""):
+        self.connectors.append((a, b, label))
+
+    def design(self):
+        page = Page("FR Hotline Voice", self.shapes, self.connectors)
+        applets, notes = visio.page_applets(page)
+        return visio_plan.convert(page, applets, notes)
+
+
+def by_name(design):
+    return {a["name"]: a for a in design.doc["applets"]}
+
+
+HEADER = ("FRANCE Hotline Voice\n+33387291980\nDataSource in Interaction Plan:\n"
+          "InputChannel (in Salesforce) = FR_ServicePartnerhotline (for Service and SpareParts), FR_Dispatching (for "
+          "Dispatching)\nRoutingCountry = FR\nInteraction Plan = FR Hotline Voice\nOutbound CLID = +33969326326\n"
+          "Interaction Plan OB CLID: Customer CLID\nEmergency Routing")
+
+
+def test_the_header_names_the_plan_and_gives_its_data_sources():
+    d = Drawing()
+    d.add(HEADER, 100, 100, None, 6, 6)
+    d.applet("SetDataSource", "Set Audio Path", 0, 0, "Data Source | Value\nzANN Path | $(RoutingCountry)/FR/")
+    design = d.design()
+    assert design.plan_name == "FR Hotline Voice" and design.properties == {"RoutingCountry": "FR"}
+    assert any("InputChannel has a value per team" in n and "information only" in n for n in design.notes)
+    assert any("outbound CLID of the plan: the design says 'Customer CLID'" in t for t in design.todo)
+    assert design.doc["plan"] == {"name": "FR Hotline Voice", "initialApplet": "Set Audio Path"}
+
+
+def test_phone_numbers_take_their_account_from_the_column_they_are_in():
+    d = Drawing()
+    d.add("TEST Vonage Acccount Numbers Service", 10, 50, None, 3, 0.3)
+    d.add("PROD Vonage Acccount Numbers Service", 20, 50, None, 3, 0.3)
+    d.add("+33387291981 (Hotline)\nData Source | Value\nTeam | FR Service", 10, 48, None, 3, 1)
+    d.add("+33387291980 (Hotline)\nData Source | Value\nTeam | FR Service", 20, 48, None, 3, 1)
+    d.applet("SetDataSource", "Set A", 0, 0, "Data Source | Value\nA | 1")
+    numbers = d.design().numbers
+    assert numbers == [{"address": "33387291980", "label": "Hotline", "account": "prod", "properties": {"Team": "FR Service"}},
+                       {"address": "33387291981", "label": "Hotline", "account": "test", "properties": {"Team": "FR Service"}}]
+
+
+def test_set_data_source_rows_and_the_failure_convention():
+    d = Drawing()
+    a = d.applet("SetDataSource", "Set Audio Files", 0, 0, "Data Source | Value\nzANN A | $(zANN Path)A.wav\n"
+                 "{ Callback announcements }\nzANN B| <empty>")
+    b = d.applet("SetDataSource", "Set Failure Update VC", 10, 0)
+    d.link(a, b)
+    s = by_name(d.design())
+    assert s["Set Audio Files"]["settings"]["DataSources"] == [{"Key": "zANN A", "Value": "$(zANN Path)A.wav"},
+                                                               {"Key": "zANN B", "Value": ""}]
+    assert s["Set Audio Files"]["next"] == {"NextApplet": "Set Failure Update VC"}
+    # No box: "Failure <rest of the name>" = True, as the live plans set it.
+    assert s["Set Failure Update VC"]["settings"]["DataSources"] == [{"Key": "Failure Update VC", "Value": "True"}]
+
+
+def test_announcer_and_menu_announce_from_their_data_source():
+    d = Drawing()
+    m = d.applet("Menu", "Menu IVR", 0, 0, "Announcement in French:\nAnnouncement Type: Dynamic\n"
+                 "Announce From: $(zANN MenuIVR)\nNumber of Replays: 2")
+    one = d.applet("SetDataSource", "Set One", 10, 0, "Data Source | Value\nX | 1")
+    none = d.applet("SetDataSource", "Set None", 20, 0, "Data Source | Value\nX | 0")
+    ann = d.applet("DataAnnouncer", "Announcer Busy", 30, 0, "Announcement Type: Dynamic\nAnnounce From: $(zANN Busy)")
+    d.link(m, one, "1")
+    d.link(m, none, "No Input")
+    d.link(one, ann)
+    design = d.design()
+    s = by_name(design)
+    assert s["Menu IVR"]["settings"]["AnnouncementDataSource"] == "zANN MenuIVR"
+    assert s["Menu IVR"]["settings"]["TimeoutCount"] == 2
+    assert s["Menu IVR"]["next"] == {"Choices.1": "Set One", "TimeoutApplet": "Set None",
+                                     "FailureApplet": "Set Failure Menu IVR"}
+    # No failure connector: "Set Failure Menu IVR" is added; "Set None" sets no "Option Selected": on to it.
+    assert s["Menu IVR"]["next"]["FailureApplet"] == "Set Failure Menu IVR"
+    assert s["Set Failure Menu IVR"]["settings"] == {"DataSources": [{"Key": "Failure Menu IVR", "Value": "True"}]}
+    assert s["Set Failure Menu IVR"]["next"] == {"NextApplet": "Set None"}
+    assert s["Announcer Busy"]["settings"]["DataSource"] == "zANN Busy"
+    assert s["Announcer Busy"]["settings"]["AnnouncementType"] == "ExternalFile"
+
+
+def test_a_router_without_box_compares_the_data_source_set_to_its_values():
+    d = Drawing()
+    sds = d.applet("SetDataSource", "Set IVR 1", 0, 0, "Data Source | Value\nQueueNameForOmni | Queue $(RoutingCountry) Gas")
+    sds2 = d.applet("SetDataSource", "Set IVR 2", 0, 20, "Data Source | Value\nQueueNameForOmni | Queue $(RoutingCountry) Oil")
+    d.add(HEADER, 100, 100, None, 6, 6)
+    r = d.applet("DataRouter", "Check QueueName", 10, 0)
+    gas = d.applet("ACD", "Queue Gas", 20, 0, "Group: FR Service (3301)")
+    oil = d.applet("ACD", "Queue Oil", 30, 0, "Group: FR Service (3301)")
+    d.link(sds, r)
+    d.link(sds2, r)
+    d.link(r, gas, "Queue FR Gas Default")
+    d.link(r, oil, "Queue FR Oil")
+    design = d.design()
+    router = by_name(design)["Check QueueName"]
+    assert [x["LeftHandDataSource"] for x in router["settings"]["RoutingRules"]] == ["QueueNameForOmni"] * 2
+    assert [x["RightHandFixedValue"] for x in router["settings"]["RoutingRules"]] == ["Queue FR Gas", "Queue FR Oil"]
+    assert router["next"] == {"RoutingRules.0": "Queue Gas", "DefaultApplet": "Queue Gas", "RoutingRules.1": "Queue Oil"}
+    assert any("no box gives its data source: 'QueueNameForOmni'" in n for n in design.notes)
+
+
+def test_a_router_comparing_values_the_design_never_sets_is_flagged():
+    d = Drawing()
+    d.add("+33387291981 (Hotline)\nData Source | Value\nTeam | FR Service", 50, 50, None, 3, 1)
+    r = d.applet("DataRouter", "Check Team", 0, 0, "Data Source:\nTeam\nequals:\nService, SpareParts")
+    t = d.applet("SetDataSource", "Set T", 10, 0, "Data Source | Value\nX | 1")
+    d.link(r, t, "Service")
+    design = d.design()
+    rule = by_name(design)["Check Team"]["settings"]["RoutingRules"][0]
+    assert (rule["LeftHandDataSource"], rule["OperatorType"], rule["RightHandFixedValue"]) == ("Team", "equals", "Service")
+    assert ("'Check Team': compares Team equals 'Service', but the design sets Team only to 'FR Service': maybe "
+            "'contains' is meant ('FR Service')") in design.todo
+
+
+def test_a_schedule_from_the_opening_times_and_the_bank_holidays():
+    d = Drawing()
+    d.add(HEADER, 100, 100, None, 6, 6)
+    s = d.applet("ScheduleRouter", "Schedule FR OT + Holidays", 0, 0, "Opening Times\nMo-Fr.: 8:00-12:00\nand 13:30-17:00")
+    d.add("Bank Holidays 2026\n25 Dec (Fri): Christmas Day\n24.12 (12:00 - 0:00)", 50, 50, None, 3, 1)
+    targets = [d.applet("SetDataSource", f"Set {x}", 10 + 10 * i, 0, "Data Source | Value\nX | 1")
+               for i, x in enumerate(("Open", "Closed", "Holidays"))]
+    for status, t in zip(("Open", "Closed", "Holidays"), targets):
+        d.link(s, t, status)
+    design = d.design()
+    router = by_name(design)["Schedule FR OT and Holidays"]
+    assert router["settings"]["Schedule"] == "FR OT + Holidays"
+    assert router["next"]["DefaultApplet"] == "Set Open" and router["scheduleStatuses"] == ["Open", "Closed", "Holidays"]
+    body, = design.doc["requires"]["schedules"]
+    assert body["timezone"] == "Europe/Paris" and body["defaultTarget"] == "Closed"
+    assert body["dayOfWeek"] == {d: f"_regularDay{d.capitalize()}" for d in ("monday", "tuesday", "wednesday",
+                                                                             "thursday", "friday")}
+    assert body["dayDefinitions"]["_regularDayFriday"]["periods"] == [
+        {"start": "08:00:00.0000000", "end": "12:00:00.0000000", "target": "Open"},
+        {"start": "13:30:00.0000000", "end": "17:00:00.0000000", "target": "Open"}]
+    assert {"name": "Christmas Day 2026", "date": "2026-12-25", "dayDefinition": "Christmas Day 2026",
+            "enabled": True} in body["customDays"]
+    half = body["dayDefinitions"]["Bank Holiday 2026-12-24 2026"]["periods"]
+    assert half == [{"start": "12:00:00.0000000", "end": "23:59:59.9999999", "target": "Holidays"}]
+    # No failure connector: a "Set Failure" Set Data Source is added, as in the live plans (user).
+    assert router["next"]["FailureApplet"] == "Set Failure Schedule FR OT and Holidays"
+    failure = by_name(design)["Set Failure Schedule FR OT and Holidays"]
+    assert failure["settings"] == {"DataSources": [{"Key": "Failure Schedule FR OT and Holidays", "Value": "True"}]}
+    assert failure["next"] == {"NextApplet": "Set Open"}
+
+
+def test_an_acd_takes_its_group_breakouts_and_queue_announcements_from_the_legend():
+    d = Drawing()
+    q = d.applet("ACD", "Queue Dispatching", 0, 0, "Group:\nFR Dispatching (3303)")
+    d.add("2", -0.6, -0.4, visio.MARKER_FILL, 0.3, 0.3)  # on the ACD
+    d.add("2", 40, 40, visio.MARKER_FILL, 0.3, 0.3)  # the legend
+    d.add("Queue Announcements\nName: WaitingQueue2b", 43, 39, visio.MARKER_FILL, 2, 0.3)
+    d.add("Queue Announcements\nName: WaitingQueue2a", 43, 40, visio.MARKER_FILL, 2, 0.3)
+    busy = d.applet("DataAnnouncer", "Announcer Busy", 10, 0, "Announcement Type: Dynamic\nAnnounce From: $(zANN Busy)")
+    cb = d.applet("Shim", "CORE Function: Interview for Callback", 20, 0)
+    late = d.applet("DataAnnouncer", "Announcer Late", 30, 0, "Announcement Type: Dynamic\nAnnounce From: $(zANN Late)")
+    d.link(q, busy, "Queue Length = 3")
+    d.link(q, cb, "Voluntari Breakout, key 1")
+    d.link(q, late, "Time (2 minutes) No Agent Logged In")
+    design = d.design()
+    s = by_name(design)["Queue Dispatching"]
+    assert s["settings"]["Groups"] == [{"Slot": 0, "Name": "FR Dispatching", "DisplayId": "3303", "TimedOverflow": ""}]
+    assert (s["settings"]["Announcement1Dynamic"], s["settings"]["Announcement2Dynamic"]) == ("zANN WaitingQueue2a",
+                                                                                            "zANN WaitingQueue2b")
+    assert s["settings"]["MaxQueueLength"] == "3" and s["settings"]["UnlimitedQueueLength"] is False
+    assert s["settings"]["QueueTimeoutAsSeconds"] == "120"
+    assert s["next"] == {"MaxQueueApplet": "Announcer Busy", "App1": "CORE Function Interview for Callback",
+                         "QueueTimeoutApplet": "Announcer Late", "NoAgentsLoggedInApplet": "Announcer Late"}
+    assert design.groups == [{"groupDisplayId": "3303", "groupName": "FR Dispatching"}]
+    assert design.doc["requires"]["groups"] == design.groups
+    assert importer.unsupported_reason(s) is None
+
+
+def test_a_virtual_assistant_maps_its_parameters_and_a_misnamed_data_source_is_flagged():
+    d = Drawing()
+    sds = d.applet("SetDataSource", "Set VA Source", 0, 0, "Data Source | Value\nVCC_VirtualAssistant_Source | FR_Tech")
+    va = d.applet("VirtualAssistant", "VA SerialNumber FR", 10, 0,
+                  "DataSource to VA:\n$(CallGuid) = VCC_GUID\n$(VirtualAssistant_Source) = VCC_VirtualAssistans_Source",
+                  "DataSource back from VA\nVA_SerialNumber = $(Vonage_CallerInputSerialNumber)")
+    d.link(sds, va)
+    design = d.design()
+    s = by_name(design)["VA SerialNumber FR"]["settings"]
+    assert s["DataSourcesToVirtualAssistantParamsMapping"] == [
+        {"Source": "$(CallGuid)", "Destination": "VCC_GUID"},
+        {"Source": "$(VirtualAssistant_Source)", "Destination": "VCC_VirtualAssistans_Source"}]
+    assert s["VirtualAssistantParamsToDataSourcesMapping"] == [
+        {"Source": "VA_SerialNumber", "Destination": "$(Vonage_CallerInputSerialNumber)"}]
+    # ID, number and API key are required and not in the design: created empty, not saved (user).
+    va = by_name(design)["VA SerialNumber FR"]
+    assert va["createOnly"].startswith("the design gives neither its ID, number nor API key")
+    assert "$(CallGuid) -> VCC_GUID" in va["createOnly"]
+    assert "VirtualAgentId" not in va["settings"] and importer.unsupported_reason(va) is None
+    assert ("'VA SerialNumber FR' reads data source 'VirtualAssistant_Source', which nothing in the design sets: is "
+            "'VCC_VirtualAssistant_Source' meant?") in design.todo
+
+
+def test_routes_keep_the_plan_name_and_typos_match_the_accounts_plan():
+    d = Drawing()
+    r = d.applet("Shim", "CORE Function: Set Call Recording Choice and Get Voicecall intially", 0, 0)
+    y = d.add("Check which Menu Audio File", 5, 0, visio.CORE_TARGET)
+    back = d.applet("SetDataSource", "Set Back", 10, 0, "Data Source | Value\nX | 1")
+    d.link(r, y)
+    d.link(y, back)
+    design = d.design()
+    route = by_name(design)["CORE Function Set Call Recording Choice and Get"]  # 50 characters at most
+    assert route["settings"]["TargetPlan"] == "CORE Function: Set Call Recording Choice and Get Voicecall intially"
+    assert route["settings"]["TargetApplet"] == "Check which Menu Audio File"
+    assert route["next"] == {"FailureApplet": "Set Back"}
+    visio_plan.match_core_plans(design, ["CORE Function: Set Call Recording Choice and Get Voicecall initially"])
+    assert route["settings"]["TargetPlan"] == "CORE Function: Set Call Recording Choice and Get Voicecall initially"
+    assert any("the design says" in n for n in design.notes)
+
+
+def test_dial_in_config_branches_by_label_or_by_the_target_name():
+    d = Drawing()
+    dic = d.applet("DialInConfig", "Service Emergency", 0, 0)
+    e = d.applet("DataAnnouncer", "Announcer Team Emergency", 10, 0, "Announcement Type: Dynamic\nAnnounce From: $(zANN E)")
+    n = d.applet("SetDataSource", "Set CoreFlag", 20, 0, "Data Source | Value\nCoreFlag | x")
+    d.link(dic, e)
+    d.link(dic, n, "Normal")
+    s = by_name(d.design())["Service Emergency"]
+    assert s["next"] == {"NextApplet.1": "Announcer Team Emergency", "NextApplet.0": "Set CoreFlag"}
+    assert s["settings"]["SelectedConfiguration"] == 0
+
+
+def test_two_applets_without_connectors_leading_to_them_leave_the_initial_applet_unset():
+    d = Drawing()
+    d.applet("SetDataSource", "Set A", 0, 0, "Data Source | Value\nA | 1")
+    d.applet("SetDataSource", "Set B", 10, 0, "Data Source | Value\nB | 1")
+    design = d.design()
+    assert design.doc["plan"]["initialApplet"] is None
+    assert any(t.startswith("initial applet: 2 applets") for t in design.todo)
+
+
+# --- the plan management API ---
+
+class FakeApi:
+    def __init__(self, plans=None):
+        self.plans, self.calls = plans or [], []
+
+    def request(self, method, url, headers=None, json=None, timeout=None, **kw):
+        self.calls.append((method, url.split("newvoicemedia.com/", 1)[1], json))
+        r = MagicMock(status_code=200)
+        if method == "GET":
+            r.json.return_value = self.plans
+        else:
+            r.status_code = 201 if method == "POST" else 200
+            r.json.return_value = {**(json or {}), "id": "new"}
+        return r
+
+
+class Tokens:
+    def token(self, scope):
+        return scope
+
+
+def admin(api, writes=True):
+    account = Account(name="JPlana", region="emea", allow_portal_writes=writes, portal_account="Partner_JPlana")
+    return PlanAdmin(account, session=api, providers=[Tokens()], log=lambda m: None)
+
+
+def test_a_plan_is_created_as_the_page_creates_it():
+    api = FakeApi()
+    admin(api).create_plan("FR Hotline Voice", {"RoutingCountry": "FR"})
+    method, path, body = api.calls[-1]
+    assert (method, path) == ("POST", "interaction-plan/plans")
+    assert body == {"name": "FR Hotline Voice", "allowTransfer": False, "enableDtmfTransfer": False,
+                    "allowScvTransfer": False, "appletRestrictionLevel": "Default", "description": None,
+                    "reportingGroup": None, "tags": None,
+                    "interactionProperties": [{"key": "RoutingCountry", "value": "FR"}]}
+
+
+def test_an_existing_name_or_disabled_writes_are_refused():
+    with pytest.raises(PlanAdminError, match="already exists"):
+        admin(FakeApi([{"id": "1", "name": "FR Hotline Voice"}])).create_plan("FR Hotline Voice")
+    with pytest.raises(PlanAdminError, match="Writes are disabled"):
+        admin(FakeApi(), writes=False).create_plan("X")
+
+
+def test_a_plan_is_patched_whole_with_its_data_sources_merged():
+    plan = {"id": "p1", "name": "FR Hotline Voice", "allowTransfer": True, "reportingGroup": "FR",
+            "interactionProperties": [{"key": "routingcountry", "value": "BE"}, {"key": "Team", "value": "x"}]}
+    props, changes = merge_properties(plan["interactionProperties"], {"RoutingCountry": "FR", "Flow": "Hotline"})
+    assert props == [{"key": "routingcountry", "value": "FR"}, {"key": "Team", "value": "x"},
+                     {"key": "Flow", "value": "Hotline"}]
+    assert changes == ["changed routingcountry from 'BE' to 'FR'", "added Flow = Hotline"]
+    api = FakeApi()
+    admin(api).update_plan(plan, interactionProperties=props)
+    method, path, body = api.calls[-1]
+    assert (method, path) == ("PATCH", "interaction-plan/plans/p1")
+    assert body["allowTransfer"] is True and body["reportingGroup"] == "FR" and body["interactionProperties"] == props
+    assert set(body) == {"name", "allowTransfer", "enableDtmfTransfer", "allowScvTransfer", "appletRestrictionLevel",
+                         "description", "reportingGroup", "tags", "interactionProperties"}
+
+
+def test_a_mapping_is_created_as_the_page_creates_it():
+    api = FakeApi()
+    admin(api).create_mapping("FR Hotline", "p1", [("Pstn", "33387291981")], {"Team": "FR Service"})
+    method, path, body = api.calls[-1]
+    assert (method, path) == ("POST", "interaction-plan/mappings")
+    assert body == {"name": "FR Hotline", "priority": 200, "description": None, "interactionPlan": "p1",
+                    "rules": {"toAddress": {"type": "List", "channelAddresses": [
+                        {"channelType": "Pstn", "address": "33387291981"}]}, "fromAddress": None},
+                    "validFrom": None, "interactionProperties": [{"key": "Team", "value": "FR Service"}]}
+
+
+def test_a_pstn_destination_is_patched_as_the_page_does():
+    api = FakeApi()
+    dest = {"type": "Pstn", "address": "442039919919", "telephonyServerDDIs": ["+442039919919"], "name": "Demo UK",
+            "description": "Renamed UK number", "active": True, "serviceNameReporting": "InteractionPlanReportingGroup"}
+    admin(api).update_destination(dest, [{"key": "Team", "value": "FR Service"}])
+    method, path, body = api.calls[-1]
+    assert (method, path) == ("PATCH", "address/pstn/442039919919")
+    assert body == {"type": "pstn", "name": "Demo UK", "description": "Renamed UK number",
+                    "serviceNameReporting": "InteractionPlanReportingGroup",
+                    "interactionProperties": [{"key": "Team", "value": "FR Service"}]}
+
+
+def test_settings_common_to_all_live_plans_are_set_or_warned_about():
+    d = Drawing()
+    tag = d.applet("SkillTagger", "Skill SkillSelection", 0, 0, "Skill Tagger Details:\nDynamic SkillSelection1 as mandatory")
+    q = d.applet("ACD", "Queue A", 10, 0, "Group: FR Service (3301)")
+    d.link(tag, q)
+    design = d.design()
+    assert by_name(design)["Skill SkillSelection"]["settings"]["ClearAllSkills"] is True  # as in all live Skill Taggers
+    assert by_name(design)["Queue A"]["settings"]["PostUnexpectedPresenceState"] == "Missed Work"
+    assert any(t.startswith("1 ACDs keep VCC's default ringing tone") for t in design.todo)
+    assert any(t.startswith("reporting group of the plan: not in the design") for t in design.todo)
+
+
+def test_a_menu_failure_also_sets_no_option_selected_and_goes_where_no_input_goes():
+    d = Drawing()
+    m = d.applet("Menu", "Menu IVR for Service", 0, 0, "Announcement Type: Dynamic\nAnnounce From: $(zANN M)")
+    gas = d.applet("SetDataSource", "Set IVR Selection 1 Service Gas", 10, 0, "Data Source | Value\nIVR Selection | 21")
+    none = d.applet("SetDataSource", "Set No Service Option Selected", 20, 0, "Data Source | Value\nOption Selected | False")
+    d.link(m, gas, "1")
+    d.link(m, none, "No Input")
+    d.link(none, gas)
+    s = by_name(d.design())
+    assert s["Menu IVR for Service"]["next"]["FailureApplet"] == "Set Failure Menu IVR for Service"
+    assert s["Set Failure Menu IVR for Service"]["settings"]["DataSources"] == [
+        {"Key": "Failure Menu IVR for Service", "Value": "True"}, {"Key": "Option Selected", "Value": "False"}]
+    assert s["Set Failure Menu IVR for Service"]["next"] == {"NextApplet": "Set IVR Selection 1 Service Gas"}
+
+
+def _alaw_wav(seconds: float) -> bytes:
+    # As VCC's default music: RIFF, a fmt chunk (A-law, tag 6, 8000 bytes/s), a fact chunk, then the data.
+    import struct
+    data = bytes(int(8000 * seconds))
+    fmt = struct.pack("<HHIIHHH", 6, 1, 8000, 8000, 1, 8, 0)
+    body = b"WAVE" + b"fmt " + struct.pack("<I", len(fmt)) + fmt + b"fact" + struct.pack("<II", 4, len(data))
+    body += b"data" + struct.pack("<I", len(data)) + data
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
+def test_the_default_music_is_uploaded_to_every_acd_with_its_duration():
+    assert visio_plan.wav_seconds(_alaw_wav(73.8)) == pytest.approx(73.8)
+    d = Drawing()
+    d.applet("ACD", "Queue A", 0, 0, "Group: FR Service (3301)")
+    design = d.design()
+    assert any("no music file is uploaded offline" in t for t in design.todo)
+    assert visio_plan.use_default_music(design, _alaw_wav(73.8)) == 73
+    acd = by_name(design)["Queue A"]
+    assert acd["settings"]["MusicDuration"] == "73"
+    assert acd["media"] == [{"property": "MusicFile", "file": "media/Easylife.wav", "name": None}]
+    assert not any("no music file is uploaded offline" in t for t in design.todo)

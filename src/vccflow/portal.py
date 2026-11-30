@@ -1054,6 +1054,9 @@ class PortalClient:
     def download_recording(self, path: str) -> bytes:
         """Download an ACD audio file by the path its page shows ("recordings/..."), as "Play Existing" does."""
         resp = self.session.get(f"{self.account.portal_url}/{path}", allow_redirects=False, timeout=120)
+        if resp.status_code in (401, 403) or (resp.is_redirect and "/Auth/" in resp.headers.get("Location", "")):
+            raise SessionExpired(
+                f"Portal session for '{self.account.name}' has expired. Run: vccflow login -a {self.account.name}")
         if resp.status_code != 200 or not resp.content:
             raise PortalError(f"Downloading {path} failed: HTTP {resp.status_code}")
         return resp.content

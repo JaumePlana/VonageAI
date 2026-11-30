@@ -64,8 +64,16 @@ def load_plan(plan_dir: Path) -> dict:
     return doc
 
 
+# An applet to create empty and leave unsaved, e.g. a Virtual Assistant from a Visio design, which gives
+# neither its ID, number nor API key (all required): {"createOnly": "<why>"}. Warned about, not compared,
+# and its data sources are not checked (it reads none until it is set in the portal).
+CREATE_ONLY = "createOnly"
+
+
 def unsupported_reason(applet: dict) -> str | None:
     """Why this applet cannot be imported yet, or None if it can."""
+    if applet.get(CREATE_ONLY):  # created empty and not saved: its settings are not checked
+        return None
     if applet.get("unsupported"):
         return f"was not exported: {applet['unsupported']}"
     if applet["type"] not in EDITOR_TYPES | {DATA_CONNECTOR, DATA_ROUTER, SKILL_TAGGER, SHIM, ACD, SCHEDULE_ROUTER,
@@ -627,7 +635,8 @@ def import_plan(
     if existing is None:
         log("WARNING: could not read the target account's data sources (no applet to read them from); not checked")
     else:
-        missing, notes = check_data_sources(doc["applets"], existing)
+        saved_applets = [a for a in doc["applets"] if not a.get(CREATE_ONLY)]
+        missing, notes = check_data_sources(saved_applets, existing)
         for n in notes:
             log(f"NOTE: {n}")
         if require_data_sources:
@@ -636,7 +645,7 @@ def import_plan(
             for m in missing:
                 log(f"WARNING: {m}")
             lower = {e.lower() for e in existing}
-            wanted = {n.lower(): n for n in [*aux_keys, *export.data_sources_needed(doc["applets"])]}
+            wanted = {n.lower(): n for n in [*aux_keys, *export.data_sources_needed(saved_applets)]}
             to_create = sorted((n for k, n in wanted.items() if k not in lower), key=str.lower)
             already = [k for k in aux_keys if k.lower() in lower]
             if already:
@@ -738,7 +747,7 @@ def import_plan(
         log(f"WARNING: Data Router '{name}' {verb} copied with no destination applet for: {', '.join(m)}. "
             "Set them in the portal.")
     for a in applets:
-        if a["type"] == export.VIRTUAL_ASSISTANT:
+        if a["type"] == export.VIRTUAL_ASSISTANT and not a.get(CREATE_ONLY):
             log(f"WARNING: Virtual Assistant '{a['name']}' {verb} copied with the API key "
                 f"'{export.VA_KEY_PLACEHOLDER}': VCC never returns the key, so it cannot be copied. "
                 "Enter it in the portal.")
@@ -764,6 +773,11 @@ def import_plan(
                 f"{unsaved[a['name']]}. VCC does not save it without its Interaction Plan and applet (or data source)"
                 + (f", so its failure applet '{failure}' is not set either" if failure else "")
                 + ". Set them in the portal.")
+    for a in applets:
+        if a.get(CREATE_ONLY):
+            unsaved[a["name"]] = a[CREATE_ONLY]
+            log(f"WARNING: {a.get('kind') or a['type']} '{a['name']}' {verb} created empty and not saved: "
+                f"{a[CREATE_ONLY]}. Set it in the portal.")
     if to_create:
         where = "added to the existing" if aux_in_target else "set in a new"
         log(f"NOTE: the {count(len(to_create), 'missing data source')} {are(len(to_create), dry_run)} {where} auxiliary "
@@ -822,8 +836,14 @@ def import_plan(
                 created_groups += _create_groups(groups, late, log)
 
         log("2. Saving settings and connections")
-        for a in applets:
+        # Set Data Source applets first: saving one registers its data sources, and VCC refuses an applet
+        # reading a data source the account does not have yet ("The value for 'Announce from' field is
+        # invalid.", a dynamic Announcer, JPlana 2026-11-30).
+        for a in sorted(applets, key=lambda x: x["type"] != "SetDataSource"):
             nxt = a.get("next", {})
+            if a.get(CREATE_ONLY):
+                log(f"   {a['name']}: created empty and not saved (see the warning above)")
+                continue
             if a["type"] == DATA_CONNECTOR:
                 portal.save_data_connector(target_plan_id, a["name"], a["settings"], nxt)
             elif a["type"] == SKILL_TAGGER:
@@ -970,7 +990,7 @@ def import_plan(
         log(f"NOTE: the comparison leaves out the initial applet of {count(len(unset), 'Callback')} copied with "
             f"'Return to previous queue' (see the warnings above): {', '.join(unset)}")
     if unsaved:
-        log(f"NOTE: the comparison leaves out the {count(len(unsaved), 'Route to Interaction Plan applet')} copied without "
+        log(f"NOTE: the comparison leaves out the {count(len(unsaved), 'applet')} copied without "
             f"their settings (see the warnings above): {', '.join(sorted(unsaved))}")
     for n in notes:
         log(f"NOTE: {n}")

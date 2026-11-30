@@ -64,13 +64,39 @@ def test_the_va_number_reads_its_data_sources():
     ({"VirtualAgentId": ""}, "ID '' is not 1 to 50 characters"),
     ({"VonageAiAgentPhoneNumber": None}, "Number None is not 1 to 50 characters"),
     ({"VonageAiAgentPhoneNumber": "+" + "1" * 50}, "is not 1 to 50 characters"),
-    ({"DataSourcesToVirtualAssistantParamsMapping": [{"x": 1}]}, "DataSourcesToVirtualAssistantParamsMapping has not been recorded"),
+    ({"DataSourcesToVirtualAssistantParamsMapping": [{"x": 1}]}, "entry {'x': 1} is not a Source and a Destination"),
+    ({"DataSourcesToVirtualAssistantParamsMapping": [{"Source": "CallGuid", "Destination": "VCC_GUID"}]},
+     "Source 'CallGuid' is not a data source"),
+    ({"VirtualAssistantParamsToDataSourcesMapping": [{"Source": "VA_SerialNumber", "Destination": "x"}]},
+     "Destination 'x' is not a data source"),
     ({"Other": 1}, "settings Other have not been recorded yet"),
 ])
 def test_va_refusals(change, message):
     e = exported(VA)
     e["settings"].update(change)
     assert message in unsupported_reason(e)
+
+
+# The mappings as virtualAssistantParameters.har saves them (VA SerialNumber LU).
+MAPPED = {**VA, "DataSourcesToVirtualAssistantParamsMapping": [
+    {"Source": "$(CallGuid)", "Destination": "VCC_GUID"}, {"Source": "$(VoiceCall|Id)", "Destination": "SF_VCC_VOICE_CALL"}],
+    "VirtualAssistantParamsToDataSourcesMapping": [
+    {"Source": "VA_SerialNumber", "Destination": "$(Vonage_CallerInputSerialNumber)"},
+    {"Source": "FAULT_CODE", "Destination": "$($(abc))"}]}
+
+
+def test_va_parameter_mappings_are_copied_as_they_are():
+    e = exported(MAPPED)
+    assert unsupported_reason(e) is None
+    assert e["settings"]["VirtualAssistantParamsToDataSourcesMapping"][1] == {"Source": "FAULT_CODE",
+                                                                              "Destination": "$($(abc))"}
+
+
+def test_the_data_sources_mapped_to_the_va_are_read_and_those_back_from_it_are_set():
+    e = exported(MAPPED)
+    assert data_sources_used(e) == {"abc", "CallGuid", "VoiceCall|Id"}
+    # VCC creates the data source named inside the outer "$(...)": "$(abc)" for "$($(abc))".
+    assert data_sources_created(e) == {"Vonage_CallerInputSerialNumber", "$(abc)"}
 
 
 # --- Bot Connector ---
@@ -154,6 +180,8 @@ def test_import_saves_the_va_with_the_placeholder_key_and_the_bot_with_the_targe
     import_plan(portal, tmp_path, PLAN_ID, "Scratch", log=logs.append)
     target = {a["name"]: a for a in portal.list_applets(PLAN_ID)["applets"]}
     saved = {w[1]: w[2] for w in portal.writes if w[0] == "save"}
+    # Set Data Source applets are saved first: their data sources must exist before others read them.
+    assert [w[1] for w in portal.writes if w[0] == "save"][0] == "SDS Test"
     va = saved["VA Test"]
     assert va["VonageAiKey"] == VA_KEY_PLACEHOLDER and "VonageAiKeySet" not in va
     assert va["FailureAppletId"] == target["SDS Test"]["id"] and va["FailureAppletGuid"] == target["SDS Test"]["guid"]
@@ -185,3 +213,21 @@ def test_comparison_sees_changes_but_not_the_key_reference():
     no_key = json.loads(json.dumps(va))
     no_key["settings"]["VonageAiKeySet"] = False
     assert "'VA Test' setting VonageAiKeySet: source true | target false" in compare_docs(doc(va, bot), doc(no_key, bot))["differences"]
+
+
+def test_a_create_only_applet_is_created_warned_about_and_not_saved(tmp_path, monkeypatch):
+    monkeypatch.setattr("vccflow.importer.export.export_plan",
+                        lambda *a, **k: {"plan": {"initialApplet": "SDS Test"}, "applets": []})
+    va = {"name": "VA Test", "kind": "Virtual Assistant", "type": "VirtualAssistant", "createOnly": "no ID",
+          "settings": {"DataSourcesToVirtualAssistantParamsMapping": [{"Source": "$(Nowhere)", "Destination": "X"}]},
+          "next": {"FailureApplet": "SDS Test"}}
+    sds = {"name": "SDS Test", "type": "SetDataSource", "settings": {"DataSources": []}, "next": {}}
+    doc = {"format": "vccflow.plan/1", "plan": {"name": "Visio", "initialApplet": "SDS Test"}, "applets": [va, sds]}
+    (tmp_path / "plan.json").write_text(json.dumps(doc), encoding="utf-8")
+    portal, logs = FakePortal(), []
+    import_plan(portal, tmp_path, PLAN_ID, "Scratch", log=logs.append)
+    assert ("create", "VA Test", "VirtualAssistant") in portal.writes
+    assert [w[1] for w in portal.writes if w[0] == "save"] == ["SDS Test"]
+    assert "WARNING: Virtual Assistant 'VA Test' is created empty and not saved: no ID. Set it in the portal." in logs
+    assert not any("Nowhere" in m for m in logs)  # its data sources are not checked
+    assert not any("API key" in m for m in logs)  # nothing is saved, so no placeholder key either

@@ -1,0 +1,819 @@
+"""Turn a Visio design page (visio.page_applets) into a vccflow plan (vccflow.plan/1) that import-plan
+can create, plus what the design says outside the applets: the plan's data sources, its phone numbers,
+groups and skills; and the list of settings the design does not give (to complete in the portal).
+
+The drawing conventions are Viessmann's (user, 2026-11-30; see PROGRESS.md). The settings a design does
+not state take the values Viessmann's live plans use (BE Hotline Voice and CH Service B2C Voice in
+Viessmann-test, read 2026-11-30): every such choice is listed in Design.notes, every missing one in
+Design.todo. Nothing here talks to VCC.
+"""
+
+from __future__ import annotations
+
+import copy
+import difflib
+import re
+from dataclasses import dataclass, field
+from datetime import date
+
+from vccflow import export
+from vccflow.visio import Applet, Page, Shape, applet_name, loose_boxes
+
+COUNTRY_TIMEZONES = {"FR": "Europe/Paris", "BE": "Europe/Brussels", "LU": "Europe/Luxembourg",
+                     "NL": "Europe/Amsterdam", "CH": "Europe/Zurich", "AT": "Europe/Vienna", "DE": "Europe/Berlin",
+                     "UK": "Europe/London", "GB": "Europe/London", "IT": "Europe/Rome", "ES": "Europe/Madrid"}
+# Data sources VCC sets itself on every call: never "missing".
+SYSTEM_DATA_SOURCES = {"callguid"}
+ALL_DAY = ("00:00:00.0000000", "23:59:59.9999999")
+DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+DAY_ABBR = {"mo": 0, "tu": 1, "di": 1, "we": 2, "mi": 2, "th": 3, "do": 3, "fr": 4, "sa": 5, "su": 6, "so": 6}
+MONTHS = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct",
+                                      "nov", "dec"), 1)}
+
+# What every ACD of BE Hotline Voice has (Viessmann-test): the values used where a design says nothing.
+# The ACDs of LU, NL and the five CH plans have the same values (checked 2026-11-30, 70 ACDs; confirmed by
+# the user), all with the same music file and, except NL, the same ringing announcement (audio a design
+# cannot give: warned about).
+# MusicDuration is the music file's length: 0 without one (VCC saved 0 for 73, JPlana 2026-11-30).
+ACD_DEFAULTS = {
+    "CallRouterAlgorithm": "1", "AgentTiebreakAlgorithm": "0", "MaxEstimatedWaitPeriod": "", "AgePerMinute": "1",
+    "MaxQueueLength": "", "BreakoutAvailable": "0", "MusicDuration": "0", "NoAnswerTimeoutAsSeconds": "30",
+    "QueueTimeoutAsSeconds": "", "WhisperOption": "", "WrapupTimeAsSeconds": "3600", "PreferLastHandlingAgent": False,
+    "PlayTargetAnswerTime": False, "PlayRecentAnswerTime": False, "PlayTargetAnswerTimeWhenRecentUnavailable": False,
+    "ShouldPlayQueuePosition": False, "UnlimitedQueueLength": True, "BreakoutReenter": False,
+    "SalesforceTransfer": False, "Announcement1Dynamic": "", "Announcement2Dynamic": "", "Announcement3Dynamic": "",
+    "SubsequentAnnouncementDynamic": "", "MusicFileDynamic": "", "WhisperAnnouncementDynamic": "",
+    "ObjectPopDataSource": "", "PostUnexpectedPresenceState": "Missed Work", "PostWrapPresenceState": "", "Groups": [],
+    "SalesForceDialledNumber": "", "FlowDevName": "", "FallBackQueue": "", "FlowInputParameters": []}
+ACD_ANNOUNCEMENTS = ("Announcement1Dynamic", "Announcement2Dynamic", "Announcement3Dynamic",
+                     "SubsequentAnnouncementDynamic")
+MENU_DEFAULTS = {"MessageChoices": None, "Timeout": 5, "MessageTimeout": None, "TimeoutCount": 3,
+                 "TimeoutCountDescription": "3", "AudioFileName": "", "TextToSpeak": "", "Text": None, "Voice": None,
+                 "VoiceDataSource": None, "AudioFileNames": [""], "AnnouncementMedia": None,
+                 "AnnouncementType": "ExternalFile", "AnnouncementDataSource": None, "BargeIn": True,
+                 "IsDynamicVoice": False, "ResendMenu": False}
+ANNOUNCER_DEFAULTS = {"DataSource": None, "AnnouncementType": "ExternalFile", "Voice": None, "Text": None,
+                      "BargeIn": None, "RelativeDayOfWeek": False, "AnnouncementMedia": None,
+                      "TemplateMessageFormat": 0, "From": None, "TemplateKey": None, "TemplateName": None}
+DC_UPDATE_DEFAULTS = {
+    "DataProvider": "Salesforce", "Action": "UpdateSalesforceObject", "IvrSlot": [], "IvrSlotsRequired": [],
+    "CommandsWithIvrSlot": "[]",
+    "CrmRetrievalViewModel": {"MatchBy": "", "MatchDataSource": None, "FieldToMatch": None, "MaxRecords": None,
+                              "UseRawSoql": False, "Soql": None},
+    "VgipGetDataViewModel": {"RetrievedDataPoppable": False, "SkipDelayEnabled": False, "SkipDelay": False,
+                             "ExpertModeEnabled": False, "ExpertMode": False, "Protocol": None, "Query": None},
+    "VgipCreateDataViewModel": {"CreatedDataPoppable": False},
+    "ScvOmniFlowViewModel": {"DialedNumber": None, "FlowDevName": None, "FallBackQueue": None, "DataSource": None,
+                             "AgentDataSource": None, "AdditionalInputParameters": {}}}
+VA_DEFAULTS = {"VonageStudioRegion": "", "InteractionType": "Call", "VaiResultParameterName": "VIRTUAL_AGENT_RESULT"}
+
+ROW_SEPARATOR = re.compile(r"\s+\|\s*|\s*\|\s+")  # "Key | Value"; "VoiceCall|Id" has no spaces: a name
+TABLE_HEADER = re.compile(r"^data ?source\s*\|\s*value$", re.I)
+PROPERTY_LINE = re.compile(r"^([^=|]+?)\s+[=|]\s+(.+)$")
+DATA_SOURCE = re.compile(r"^\$\(([^()]+)\)$")
+GROUP_TEXT = re.compile(r"^(.+?)\s*\((\d+)\)$")
+NUMBER_BOX = re.compile(r"^\+?(\d{6,})\b(?:\s*\((.*)\))?")
+QUEUE_LEGEND = re.compile(r"Queue Announcements\s+Name:\s*(\S+)", re.I)
+TIME_RANGE = re.compile(r"(\d{1,2})[:.](\d{2})\s*-\s*(\d{1,2})[:.](\d{2})")
+DAY_SPEC = re.compile(r"^([A-Za-z]{2})[a-z]*\.?(?:\s*-\s*([A-Za-z]{2})[a-z]*\.?)?\s*\.?:\s*(.*)$")
+HOLIDAY_HEADER = re.compile(r"^Bank Holidays\s+(\d{4})$", re.I)
+HOLIDAY_DAY = re.compile(r"^(\d{1,2})[ .](?:([A-Za-z]{3})[a-z]*|(\d{1,2})\.?)\s*(?:\(([^)]*)\))?\s*:?\s*(.*)$")
+
+
+@dataclass
+class Design:
+    page: str
+    plan_name: str
+    properties: dict[str, str]  # the plan's data sources (interactionProperties)
+    doc: dict  # vccflow.plan/1, for import-plan
+    skills: list[str] = field(default_factory=list)  # "List of Skills": skills the plan needs
+    groups: list[dict] = field(default_factory=list)  # [{"groupDisplayId", "groupName"}]
+    numbers: list[dict] = field(default_factory=list)  # [{"address", "label", "account", "properties"}]
+    todo: list[str] = field(default_factory=list)  # what the design does not give: to set in the portal
+    notes: list[str] = field(default_factory=list)  # how the design was read where it is not explicit
+
+
+def _lines(text: str) -> list[str]:
+    return [line.strip() for line in text.split("\n") if line.strip()]
+
+
+def _clean(v: str) -> str:
+    return re.sub(r"\s+", " ", v).strip()
+
+
+def table_rows(text: str) -> tuple[list[tuple[str, str]], list[str]]:
+    """The rows of a "Data Source | Value" box, and its lines that are not rows."""
+    rows, other = [], []
+    lines = _lines(text)
+    if not lines or not TABLE_HEADER.match(lines[0]):
+        return [], lines
+    for line in lines[1:]:
+        parts = ROW_SEPARATOR.split(line, maxsplit=1)
+        if len(parts) == 2 and parts[0]:
+            value = _clean(parts[1])
+            rows.append((_clean(parts[0]), "" if value.lower() == "<empty>" else value))
+        else:
+            other.append(line)
+    return rows, other
+
+
+def _substitute(value: str, properties: dict[str, str]) -> str:
+    return re.sub(r"\$\(([^()]+)\)", lambda m: properties.get(m.group(1), m.group(0)), value)
+
+
+# --- the page's own boxes ---
+
+def read_header(boxes: list[Shape], page_name: str) -> tuple[str, dict[str, str], list[str], list[str]]:
+    """The plan's name and data sources from the box listing "DataSource in Interaction Plan:"; with the
+    lines that need a person (per-team values, outbound CLID) and notes."""
+    header = next((b for b in boxes if re.search(r"DataSource in Interaction Plan", b.text, re.I)), None)
+    if header is None:
+        return page_name, {}, [f"no box lists the plan's data sources (\"DataSource in Interaction Plan:\"): "
+                               f"the plan is named after the page, '{page_name}'"], []
+    name, props, todo, notes = page_name, {}, [], []
+    lines = _lines(header.text)
+    start = next(i for i, l in enumerate(lines) if re.search(r"DataSource in Interaction Plan", l, re.I)) + 1
+    for line in lines[start:]:
+        if re.match(r"^Interaction Plan OB CLID\s*:", line, re.I):
+            todo.append(f"outbound CLID of the plan: the design says '{line.split(':', 1)[1].strip()}' "
+                        "(setting it through the API is not recorded)")
+            continue
+        m = PROPERTY_LINE.match(line)
+        if not m:
+            break
+        key, value = _clean(re.sub(r"\(.*?\)", "", m.group(1))), _clean(m.group(2))
+        if key.lower() == "interaction plan":
+            name = value
+        elif key.lower().startswith("outbound clid"):
+            todo.append(f"outbound CLID numbers: {value}")
+        elif re.search(r"\(for [^)]*\)", value):
+            # Information for the reader, set elsewhere (user, 2026-11-30: InputChannel is set by Salesforce).
+            notes.append(f"data source {key} has a value per team ({value}): information only, not set")
+        else:
+            props[key] = value
+    return name, props, todo, notes
+
+
+def read_numbers(boxes: list[Shape]) -> list[dict]:
+    """Phone number boxes: "+33387291981 (Hotline)" over a "Data Source | Value" table. A number under a
+    "TEST ..." or "PROD ..." column heading belongs to that account."""
+    columns = [(b, "test" if b.text.upper().startswith("TEST") else "prod") for b in boxes
+               if re.match(r"^(TEST|PROD)\b", b.text, re.I)]
+    out = []
+    for b in boxes:
+        lines = _lines(b.text)
+        m = NUMBER_BOX.match(lines[0])
+        if not m or len(lines) < 2:
+            continue
+        rows, _ = table_rows("\n".join(lines[1:]))
+        account = min(columns, key=lambda c: abs(c[0].x - b.x))[1] if columns else None
+        out.append({"address": m.group(1), "label": m.group(2) or "", "account": account,
+                    "properties": dict(rows)})
+    return sorted(out, key=lambda n: (n["account"] or "", n["address"]))
+
+
+def read_list(boxes: list[Shape], title: str) -> list[str]:
+    box = next((b for b in boxes if _lines(b.text)[0].lower().startswith(title.lower())), None)
+    return _lines(box.text)[1:] if box else []
+
+
+def queue_legends(page: Page, applets: list[Applet]) -> dict[str, list[str]]:
+    """Marker number -> the queue announcement names its legend gives, in order ("Music only": none).
+    A legend is the boxes nearest to a marker that sits on no applet."""
+    from vccflow.visio import is_marker
+    taken = {b.id for a in applets for b in a.boxes}
+    markers = [s for s in page.shapes.values() if is_marker(s) and s.id not in taken]
+    legends: dict[str, list[str]] = {m.text: [] for m in markers}
+    if not markers:
+        return legends
+    for s in page.shapes.values():
+        hit = QUEUE_LEGEND.search(s.text)
+        if hit and s.id not in taken:
+            nearest = min(markers, key=lambda m: abs(m.x - s.x) + abs(m.y - s.y))
+            legends[nearest.text].append(hit.group(1))
+    return {k: sorted(v) for k, v in legends.items()}
+
+
+# --- applets ---
+
+class _Context:
+    def __init__(self, design: Design, applets: list[Applet], legends: dict[str, list[str]], holidays: list[str]):
+        self.design, self.applets, self.legends, self.holidays = design, applets, legends, holidays
+        self.schedules: list[dict] = []
+        self.create_only: dict[str, str] = {}  # applet -> why it is created empty and not saved
+        self.extra: list[dict] = []  # applets the design implies but does not draw (failure Set Data Sources)
+
+    def todo(self, applet: Applet, text: str) -> None:
+        self.design.todo.append(f"'{applet.name}': {text}")
+
+    def note(self, applet: Applet, text: str) -> None:
+        self.design.notes.append(f"'{applet.name}': {text}")
+
+
+def _single_next(ctx: _Context, a: Applet, key: str = "NextApplet") -> dict:
+    if not a.next:
+        return {}
+    if len({t for _, t in a.next}) > 1:
+        ctx.todo(a, f"{len(a.next)} connectors where one is expected; {key} goes to '{a.next[0][1]}'")
+    return {key: a.next[0][1]}
+
+
+def set_data_source(ctx: _Context, a: Applet) -> tuple[dict, dict]:
+    rows = []
+    for d in a.details:
+        r, other = table_rows(d)
+        rows += r
+        if r and other:
+            ctx.note(a, f"lines of its table that are not a data source and value, ignored: {' '.join(other)}")
+    if not rows and a.name.startswith("Set Failure "):
+        rows = [(a.name[len("Set "):], "True")]
+        ctx.note(a, f"no box: sets '{rows[0][0]}' to True, as the live plans' \"Set Failure\" applets do")
+    elif not rows:
+        ctx.todo(a, "no box gives the data sources it sets: saved without any")
+    return {"DataSources": [{"Key": k, "Value": v} for k, v in rows]}, _single_next(ctx, a)
+
+
+def _announcement(ctx: _Context, a: Applet) -> tuple[str | None, str | None]:
+    """(announcement type as written, data source) from a box "Announcement Type: Dynamic / Announce From:"."""
+    text = "\n".join(a.details)
+    kind = re.search(r"Announcement Type:\s*(\w+)", text, re.I)
+    kind = kind.group(1) if kind else ("Uploaded" if re.search(r"Uploaded", text, re.I) else None)
+    source = None
+    for line in _lines(text):
+        m = re.match(r"^Announce From:\s*(.+)$", line, re.I)
+        if not m:
+            continue
+        ds = DATA_SOURCE.match(m.group(1).strip())
+        if ds:
+            source = ds.group(1)
+            break
+        file = re.search(r"([A-Za-z0-9_]+)\.wav$", m.group(1).strip())
+        if file and source is None:
+            source = f"zANN {file.group(1)}"
+            ctx.note(a, f"announces from a file path, '{m.group(1).strip()}': data source '{source}' is used, as "
+                        "the live plans name them")
+    return kind, source
+
+
+def announcer(ctx: _Context, a: Applet) -> tuple[dict, dict]:
+    kind, source = _announcement(ctx, a)
+    settings = copy.deepcopy(ANNOUNCER_DEFAULTS)
+    if (kind or "").lower() == "dynamic" and source:
+        settings["DataSource"] = source
+    else:
+        settings["AnnouncementType"] = "InternalFile"
+        ctx.todo(a, f"announcement type {kind or 'not given'}: upload or set its audio in the portal")
+    nxt = {}
+    for label, target in a.next:
+        if label.lower() in ("failure", "fail"):
+            nxt["NextAppletFail"] = target
+        else:
+            nxt.setdefault("NextAppletSuccess", target)
+    if "NextAppletSuccess" in nxt:
+        nxt.setdefault("NextAppletFail", nxt["NextAppletSuccess"])
+    return settings, nxt
+
+
+def menu(ctx: _Context, a: Applet) -> tuple[dict, dict]:
+    kind, source = _announcement(ctx, a)
+    settings = copy.deepcopy(MENU_DEFAULTS)
+    if (kind or "").lower() == "dynamic" and source:
+        settings["AnnouncementDataSource"] = source
+    else:
+        settings["AnnouncementType"] = "InternalFile"
+        ctx.todo(a, f"announcement type {kind or 'not given'}: upload or set its audio in the portal")
+    replays = re.search(r"Number of Replays:\s*(\d+)", "\n".join(a.details), re.I)
+    if replays:
+        settings["TimeoutCount"] = int(replays.group(1))
+        settings["TimeoutCountDescription"] = replays.group(1)
+    else:
+        ctx.note(a, "no number of replays: 3, as the live plans have")
+    nxt = {}
+    for label, target in a.next:
+        key = label.strip()
+        if re.fullmatch(r"[0-9*#]", key):
+            nxt[f"Choices.{key}"] = target
+        elif re.fullmatch(r"no input|timeout", key, re.I):
+            nxt["TimeoutApplet"] = target
+        elif re.fullmatch(r"failure|invalid( input)?", key, re.I):
+            nxt["FailureApplet"] = target
+        else:
+            ctx.todo(a, f"connector '{label}' to '{target}' is not a key, No Input or Failure: not set")
+    if "FailureApplet" not in nxt and "TimeoutApplet" in nxt:
+        nxt["FailureApplet"] = _menu_failure(ctx, a, nxt["TimeoutApplet"])
+    elif "FailureApplet" not in nxt:
+        ctx.todo(a, "no failure (invalid key) applet and no No Input applet in the design")
+    return settings, nxt
+
+
+def _menu_failure(ctx: _Context, a: Applet, no_input: str) -> str:
+    """A menu without failure connector (user, 2026-11-30): an added Set Data Source "Set Failure <menu>"
+    setting "Failure <menu>" = True, then on to the No Input applet; when that applet is a Set Data Source
+    setting "Option Selected" (= False), the failure applet sets it too and goes where that one goes."""
+    name = applet_name(f"Set Failure {a.name}")
+    if name in {x.name for x in ctx.applets} | {e["name"] for e in ctx.extra}:
+        ctx.note(a, f"no failure connector in the design: its failure applet is '{name}'")
+        return name
+    rows = [{"Key": f"Failure {a.name}", "Value": "True"}]
+    target = no_input
+    sds = next((x for x in ctx.applets if x.name == no_input and x.type == "SetDataSource"), None)
+    if sds is not None:
+        option = [(k, v) for d in sds.details for k, v in table_rows(d)[0] if k.lower() == "option selected"]
+        if option:
+            rows += [{"Key": k, "Value": v} for k, v in option]
+            target = sds.next[0][1] if sds.next else no_input
+    ctx.extra.append({"name": name, "kind": "Set Data Source", "type": "SetDataSource",
+                      "settings": {"DataSources": rows}, "next": {"NextApplet": target}})
+    ctx.note(a, f"no failure applet in the design: '{name}' is added, setting "
+                f"{', '.join(r['Key'] + ' = ' + r['Value'] for r in rows)}, then on to '{target}'")
+    return name
+
+
+def _sds_values(ctx: _Context) -> dict[str, set[str]]:
+    """Data source -> the values the design sets it to (plan and number boxes included), $(...) of the plan's
+    data sources filled in."""
+    props = ctx.design.properties
+    values: dict[str, set[str]] = {}
+    for a in ctx.applets:
+        if a.type == "SetDataSource":
+            for d in a.details:
+                for k, v in table_rows(d)[0]:
+                    values.setdefault(k, set()).add(_substitute(v, props))
+    for k, v in props.items():
+        values.setdefault(k, set()).add(v)
+    for n in ctx.design.numbers:
+        for k, v in n["properties"].items():
+            values.setdefault(k, set()).add(v)
+    return values
+
+
+def data_router(ctx: _Context, a: Applet) -> tuple[dict, dict]:
+    text = "\n".join(a.details)
+    m = re.search(r"Data Source:\s*(.+?)\s*(equals|contains|starts with|ends with)\s*:", text.replace("\n", " "), re.I)
+    labels = [(l.strip(), t) for l, t in a.next]
+    values = _sds_values(ctx)
+    if m:
+        source, operator = m.group(1).strip(), m.group(2).lower()
+    else:
+        wanted = {re.sub(r"\s+Default$", "", l, flags=re.I) for l, _ in labels if l.lower() != "default"}
+        scored = sorted(((len(wanted & v), k) for k, v in values.items()), reverse=True)
+        if scored and scored[0][0] and scored[0][0] * 2 >= len(wanted):
+            source, operator = scored[0][1], "equals"
+            ctx.note(a, f"no box gives its data source: '{source}', the data source the plan sets to the values on "
+                        f"its connectors ({scored[0][0]} of {len(wanted)})")
+        else:
+            source, operator = "", "equals"
+            ctx.todo(a, "no box gives the data source it compares, and none the plan sets matches its connectors: "
+                        "rules saved without a data source")
+    rules, nxt = [], {}
+    for label, target in labels:
+        if label.lower() == "default":
+            nxt["DefaultApplet"] = target
+            continue
+        if not label:
+            ctx.todo(a, f"connector to '{target}' has no value: not set")
+            continue
+        value = re.sub(r"\s+Default$", "", label, flags=re.I)
+        if value != label:
+            nxt["DefaultApplet"] = target
+        boolean = value.lower() in ("true", "false")
+        nxt[f"RoutingRules.{len(rules)}"] = target
+        rules.append({"LeftHandDataSource": source, "RightHandFixedValue": "" if boolean else value,
+                      "RightHandFixedBooleanValue": (value.lower() == "true") if boolean else None,
+                      "DataType": 3 if boolean else 0, "OperatorType": operator})
+        known = values.get(source)
+        if known and operator == "equals" and not boolean and value not in known:
+            near = [v for v in sorted(known) if value.lower() in v.lower()]
+            ctx.todo(a, f"compares {source} equals '{value}', but the design sets {source} only to "
+                        f"{', '.join(repr(v) for v in sorted(known))}" + (f": maybe 'contains' is meant ({near[0]!r})"
+                                                                         if near else ""))
+    if "DefaultApplet" not in nxt:
+        ctx.todo(a, "no default applet in the design")
+    return {"RoutingRules": rules}, nxt
+
+
+def _period(h1, m1, h2, m2) -> tuple[str, str]:
+    end = ALL_DAY[1] if (int(h2), int(m2)) in ((0, 0), (24, 0)) else f"{int(h2):02d}:{m2}:00.0000000"
+    return f"{int(h1):02d}:{m1}:00.0000000", end
+
+
+def opening_times(text: str) -> dict[int, list[tuple[str, str]]]:
+    """Weekday (0 Monday) -> opening periods, from "Mo-Fr.: 8:00-12:00" (continued by "and 13:30-17:00")."""
+    week: dict[int, list] = {}
+    days: list[int] = []
+    for line in _lines(text):
+        m = DAY_SPEC.match(line)
+        if m and m.group(1).lower() in DAY_ABBR:
+            first = DAY_ABBR[m.group(1).lower()]
+            last = DAY_ABBR.get((m.group(2) or m.group(1)).lower(), first)
+            days = list(range(first, last + 1))
+            rest = m.group(3)
+        else:
+            rest = line
+        for r in TIME_RANGE.findall(rest):
+            for d in days:
+                week.setdefault(d, []).append(_period(*r))
+    return week
+
+
+def holidays(texts: list[str]) -> tuple[list[tuple[str, str, tuple[str, str]]], list[str]]:
+    """(date YYYY-MM-DD, name, period) from boxes "Bank Holidays 2026 / 25 Dec (Fri): Christmas Day" or
+    "24.12 (12:00 - 0:00)"; and the lines not understood."""
+    days, odd = [], []
+    for text in texts:
+        lines = _lines(text)
+        head = HOLIDAY_HEADER.match(lines[0]) if lines else None
+        if not head:
+            continue
+        year = int(head.group(1))
+        for line in lines[1:]:
+            m = HOLIDAY_DAY.match(line)
+            month = (MONTHS.get(m.group(2).lower()) if m.group(2) else int(m.group(3))) if m else None
+            if not m or not month:
+                odd.append(line)
+                continue
+            span, name = m.group(4) or "", m.group(5).strip()
+            t = TIME_RANGE.search(span)
+            period = _period(*t.groups()) if t else ALL_DAY
+            when = date(year, month, int(m.group(1))).isoformat()
+            days.append((when, name or f"Bank Holiday {when}", period))
+    return days, odd
+
+
+def schedule_router(ctx: _Context, a: Applet) -> tuple[dict, dict]:
+    text = "\n".join(a.details)
+    named = re.search(r"Schedule(?: Name)?:\s*(.+)", text)
+    # Schedule names may hold what applet names may not ("FR OT + Holidays"): the shape's own text.
+    name = named.group(1).strip() if named else re.sub(r"^Schedule\s+", "", _clean(a.shape.text))
+    if not named:
+        ctx.note(a, f"no box names its schedule: '{name}', after the shape")
+    nxt, statuses = {}, []
+    for label, target in a.next:
+        if label.lower() in ("failure", "fail"):
+            nxt["FailureApplet"] = target
+        elif label:
+            nxt[f"ScheduleMappings.{label}"] = target
+            statuses.append(label)
+        else:
+            ctx.todo(a, f"connector to '{target}' names no service status: not set")
+    open_status = next((s for s in statuses if s.lower() == "open"), statuses[0] if statuses else None)
+    if open_status:
+        nxt["DefaultApplet"] = nxt[f"ScheduleMappings.{open_status}"]
+        ctx.note(a, f"default applet: '{nxt['DefaultApplet']}', the {open_status} applet, as the live plans have")
+    if "FailureApplet" not in nxt and open_status:
+        # As in the live CH, BE, NL and LU plans (user, 2026-11-30; 21 of 22 live Schedule Routers): a Set Data
+        # Source "Set Failure <router>" setting "Failure <router>" = True, then on to the Open applet.
+        failure = applet_name(f"Set Failure {a.name}")
+        nxt["FailureApplet"] = failure
+        if failure not in {x.name for x in ctx.applets} | {e["name"] for e in ctx.extra}:
+            ctx.extra.append({"name": failure, "kind": "Set Data Source", "type": "SetDataSource",
+                              "settings": {"DataSources": [{"Key": f"Failure {a.name}", "Value": "True"}]},
+                              "next": {"NextApplet": nxt[f"ScheduleMappings.{open_status}"]}})
+            ctx.note(a, f"no failure applet in the design: '{failure}' is added, setting 'Failure {a.name}' = True, "
+                        f"then on to the {open_status} applet, as in the live plans")
+        else:
+            ctx.note(a, f"no failure connector in the design: its failure applet is '{failure}'")
+    elif "FailureApplet" not in nxt:
+        ctx.todo(a, "no failure applet in the design")
+    country = ctx.design.properties.get("RoutingCountry", "")
+    tz = COUNTRY_TIMEZONES.get(country.upper())
+    if not tz:
+        tz = "Europe/London"
+        ctx.todo(a, f"schedule '{name}': no time zone for RoutingCountry '{country}': Europe/London is used")
+    closed = next((s for s in statuses if s.lower() == "closed"), None)
+    holiday = next((s for s in statuses if "holiday" in s.lower()), None)
+    week = opening_times(text)
+    if not week:
+        ctx.todo(a, f"schedule '{name}': no opening times in the design")
+    if not closed:
+        ctx.todo(a, f"schedule '{name}': no Closed status: '{statuses[-1] if statuses else 'Closed'}' is the default")
+    body = {"name": name, "timezone": tz, "defaultTarget": closed or (statuses[-1] if statuses else "Closed"),
+            "is24HourFormat": True, "targets": statuses or ["Open", "Closed"], "dayDefinitions": {}, "dayOfWeek": {},
+            "customDays": []}
+    for d, periods in sorted(week.items()):
+        key = f"_regularDay{DAYS[d].capitalize()}"
+        body["dayDefinitions"][key] = {"periods": [{"start": s, "end": e, "target": open_status or "Open"}
+                                                   for s, e in periods]}
+        body["dayOfWeek"][DAYS[d]] = key
+    if holiday:
+        days, odd = holidays(ctx.holidays)
+        for line in odd:
+            ctx.todo(a, f"schedule '{name}': holiday line '{line}' not understood")
+        for when, title, period in days:
+            label = f"{title} {when[:4]}"
+            body["dayDefinitions"][label] = {"periods": [{"start": period[0], "end": period[1], "target": holiday}]}
+            body["customDays"].append({"name": label, "date": when, "dayDefinition": label, "enabled": True})
+        if days:
+            ctx.note(a, f"schedule '{name}': {len(days)} bank holidays from the design's \"Bank Holidays\" boxes, "
+                        f"service status {holiday}: {', '.join(f'{t} ({w})' for w, t, _ in days)}")
+        else:
+            ctx.todo(a, f"schedule '{name}': status {holiday} has no days in the design")
+    ctx.schedules.append(body)
+    return {"Schedule": name, "ScheduleNextAppletMappings": {}}, nxt
+
+
+def dial_in_config(ctx: _Context, a: Applet) -> tuple[dict, dict]:
+    nxt = {}
+    for label, target in a.next:
+        low = label.strip().lower()
+        if low in ("normal", "0"):
+            i = 0
+        elif low in ("emergency", "1"):
+            i = 1
+        elif not low:
+            i = 1 if "emergency" in target.lower() else 0
+            ctx.note(a, f"connector to '{target}' has no label: configuration {i} "
+                        f"({'emergency' if i else 'normal'}), after the applet's name")
+        else:
+            ctx.todo(a, f"connector '{label}' to '{target}' is neither Normal nor Emergency: not set")
+            continue
+        nxt[f"NextApplet.{i}"] = target
+    return {"SelectedConfiguration": 0, "AltText.0": "Normal Routing", "AltText.1": "Emergency announcement"}, nxt
+
+
+def route(ctx: _Context, a: Applet) -> tuple[dict, dict]:
+    plan = re.sub(r"\s+", " ", a.shape.text).strip()
+    if not a.core_target:
+        ctx.todo(a, f"no yellow shape names the applet to jump to in '{plan}'")
+    if not a.next:  # on purpose (user, 2026-11-30): the call ends in the CORE plan
+        ctx.note(a, "no connector back from the CORE plan: the call ends there; no failure applet")
+    return ({"RouteType": "Interaction plan", "TargetPlan": plan, "TargetApplet": a.core_target or "",
+             "DataSourceName": "", "TransferIvrData": False, "TransferDdi": False, "TransferAgentId": False},
+            {"FailureApplet": a.next[0][1]} if a.next else {})
+
+
+def skill_tagger(ctx: _Context, a: Applet) -> tuple[dict, dict]:
+    static, dynamic = [], []
+    for line in _lines("\n".join(a.details)):
+        m = re.match(r"^(Dynamic|Static)\s+(.+?)\s+as\s+(optional|mandatory)$", line, re.I)
+        if m:
+            entry = {"Name": m.group(2), "Necessity": 2 if m.group(3).lower() == "mandatory" else 1,
+                     "RequiredDays": 0, "RequiredHours": 0, "RequiredMinutes": 0, "RequiredSeconds": 0}
+            (dynamic if m.group(1).lower() == "dynamic" else static).append(entry)
+        elif not line.lower().startswith("skill tagger"):
+            ctx.todo(a, f"line '{line}' is not \"Dynamic|Static <name> as optional|mandatory\": not set")
+    if not static and not dynamic:
+        ctx.todo(a, "no box lists its skills")
+    ctx.note(a, "\"Remove all existing skills\" is on, as in all the live Skill Taggers")
+    return ({"ClearAllSkills": True, "Skills": static, "DynamicSkills": dynamic, "AgentIdDataSource": "",
+             "LoggedInTimeoutDataSource": "", "LoggedOutTimeoutDataSource": "", "InterruptAgentWhilstAway": False},
+            _single_next(ctx, a))
+
+
+def _sf_field(label: str) -> tuple[str, str]:
+    """("VoiceCall", "Queue__c") for "Voice Call|Queue"; the record ID for "... ID"."""
+    obj, _, name = label.partition("|")
+    obj = re.sub(r"\s+", "", obj)
+    name = name.strip()
+    if re.search(r"\bID$", name):
+        return obj, "Id"
+    return obj, re.sub(r"\s+", "", name) + "__c"
+
+
+def data_connector(ctx: _Context, a: Applet) -> tuple[dict, dict]:
+    lines = _lines("\n".join(a.details))
+    nxt = {}
+    for label, target in a.next:
+        if label.lower() in ("failure", "fail"):
+            nxt["NextAppletInterfaceFailure"] = target
+        else:
+            nxt["NextApplet"] = target
+    if not lines or lines[0].upper() != "UPDATE" or "Source" not in lines:
+        ctx.todo(a, "only a Salesforce UPDATE box (UPDATE / fields / Source / data sources) is understood: "
+                    "configure it in the portal")
+        return {**copy.deepcopy(DC_UPDATE_DEFAULTS), "ResponseItems": [], "MatchObjectName": "",
+                "CrmCreationViewModel": {"CrmObjectParameters": []}}, nxt
+    i = lines.index("Source")
+    fields, sources = lines[1:i], lines[i + 1:]
+    if len(fields) != len(sources):
+        ctx.todo(a, f"{len(fields)} fields and {len(sources)} data sources: they are paired in order")
+    params, objects = [], set()
+    for f, s in zip(fields, sources):
+        obj, name = _sf_field(f)
+        objects.add(obj)
+        src_obj, src = _sf_field(s) if "|" in s else (None, s)
+        value = f"{src_obj}|{src}" if src_obj else s
+        params.append({"DataSourceType": 0, "CrmField": f"{obj}|{name}", "Value": value})
+    obj = sorted(objects)[0] if objects else ""
+    if len(objects) > 1:
+        ctx.todo(a, f"fields of several objects ({', '.join(sorted(objects))}): '{obj}' is updated")
+    ctx.note(a, f"Salesforce field names from the design's labels: {', '.join(p['CrmField'] for p in params)} "
+                "(a label 'X ID' is the record ID; others get __c): check them")
+    return ({**copy.deepcopy(DC_UPDATE_DEFAULTS), "ResponseItems": [f"{obj}|Id"], "MatchObjectName": obj,
+             "CrmCreationViewModel": {"CrmObjectParameters": params}}, nxt)
+
+
+def acd(ctx: _Context, a: Applet) -> tuple[dict, dict]:
+    settings = copy.deepcopy(ACD_DEFAULTS)
+    groups = []
+    for d in a.details:  # "Group: FR Service (3301)", the group on the same line or the next ones
+        head = re.match(r"^Groups?:\s*(.*)$", d.replace("\n", " "), re.I)
+        for m in re.finditer(r"([^,()]+?)\s*\((\d+)\)", head.group(1) if head else ""):
+            groups.append({"Slot": len(groups), "Name": m.group(1).strip(), "DisplayId": m.group(2),
+                           "TimedOverflow": ""})
+    if not groups:
+        ctx.todo(a, "no box gives its group")
+    settings["Groups"] = groups
+    markers = [b.text for b in a.boxes if re.fullmatch(r"\d+", b.text)]
+    if markers:
+        names = ctx.legends.get(markers[0])
+        if names is None:
+            ctx.todo(a, f"queue announcements {markers[0]}: no legend with that number on the page")
+        elif not names:
+            ctx.note(a, f"queue announcements {markers[0]}: music only")
+        else:
+            for key, n in zip(ACD_ANNOUNCEMENTS, names):
+                settings[key] = f"zANN {n}"
+            ctx.note(a, f"queue announcements {markers[0]}: data sources " +
+                     ", ".join(f"zANN {n}" for n in names[:4]))
+    else:
+        ctx.todo(a, "no queue announcement number: no announcements set")
+    nxt = {}
+    for label, target in a.next:
+        length = re.search(r"Queue Length\s*=\s*(\d+)", label, re.I)
+        key = re.search(r"Breakout.*?key\s*([0-9])", label, re.I)
+        minutes = re.search(r"Time\s*\((\d+)\s*min", label, re.I)
+        seconds = re.search(r"Time\s*\((\d+)\s*s", label, re.I)
+        matched = False
+        if length:
+            settings.update(MaxQueueLength=length.group(1), UnlimitedQueueLength=False)
+            nxt["MaxQueueApplet"] = target
+            matched = True
+        if key:
+            nxt[f"App{key.group(1)}"] = target
+            matched = True
+        if minutes or seconds:
+            settings["QueueTimeoutAsSeconds"] = str(int(minutes.group(1)) * 60 if minutes else int(seconds.group(1)))
+            nxt["QueueTimeoutApplet"] = target
+            matched = True
+        if re.search(r"No Agents? Logged In", label, re.I):
+            nxt["NoAgentsLoggedInApplet"] = target
+            matched = True
+        if not matched:
+            ctx.todo(a, f"connector {label or '(no label)'!r} to '{target}' is not a breakout vccflow knows "
+                        "(Queue Length = n, Voluntary Breakout key n, Time (n minutes), No Agent Logged In): not set")
+    return settings, nxt
+
+
+def virtual_assistant(ctx: _Context, a: Applet) -> tuple[dict, dict]:
+    to_va, back = [], []
+    section = None
+    for line in _lines("\n".join(a.details)):
+        if re.match(r"^DataSource to VA", line, re.I):
+            section, line = to_va, re.sub(r"^DataSource to VA:?", "", line, flags=re.I).strip()
+        elif re.match(r"^DataSource back from VA", line, re.I):
+            section, line = back, re.sub(r"^DataSource back from VA:?", "", line, flags=re.I).strip()
+        if section is None or "=" not in line:
+            continue
+        left, right = line.split("=", 1)
+        section.append({"Source": left.strip(), "Destination": right.strip()})
+    # ID, number and API key are required and not in the design; the parameter mappings need them too (VCC
+    # reads the VA's parameters with them). So the applet is created empty (user, 2026-11-30).
+    mappings = [f"{m['Source']} -> {m['Destination']}" for m in to_va + back]
+    ctx.create_only[a.name] = ("the design gives neither its ID, number nor API key, which VCC requires (the live "
+                               "VAs all use ID 67d2c9cb67768133b9d79ec8, number +4964522159744, region EU)"
+                               + (f"; then map {', '.join(mappings)}" if mappings else ""))
+    nxt = {}
+    for label, target in a.next:
+        if label.lower() in ("failure", "fail"):
+            nxt["FailureApplet"] = target
+        else:
+            nxt["NextApplet"] = target
+    return ({"DataSourcesToVirtualAssistantParamsMapping": to_va, "VirtualAssistantParamsToDataSourcesMapping": back,
+             **VA_DEFAULTS}, nxt)
+
+
+CONVERTERS = {"SetDataSource": set_data_source, "DataAnnouncer": announcer, "Menu": menu, "DataRouter": data_router,
+              "ScheduleRouter": schedule_router, "DialInConfig": dial_in_config, "Shim": route,
+              "SkillTagger": skill_tagger, "DataRetriever": data_connector, "ACD": acd,
+              "VirtualAssistant": virtual_assistant}
+KINDS = {"SetDataSource": "Set Data Source", "DataAnnouncer": "Announcer", "Menu": "Menu", "DataRouter": "Data Router",
+         "ScheduleRouter": "Schedule Router", "DialInConfig": "Dial In Config", "Shim": "Route To Interaction Plan",
+         "SkillTagger": "Skill Tagger", "DataRetriever": "Data Connector", "ACD": "ACD",
+         "VirtualAssistant": "Virtual Assistant", "CallDivert": "Call Connect Router",
+         "DigitStringCollection": "Collect Input"}
+
+
+def convert(page: Page, applets: list[Applet], read_notes: list[str] | None = None) -> Design:
+    """The plan a design page describes, for import-plan; see Design."""
+    boxes = loose_boxes(page, applets)
+    name, props, todo, notes = read_header(boxes, page.name)
+    design = Design(page.name, name, props, {}, todo=todo, notes=[*(read_notes or []), *notes])
+    design.numbers = read_numbers(boxes)
+    design.skills = read_list(boxes, "List of Skills")
+    groups = {}
+    for line in read_list(boxes, "List of Groups"):
+        m = GROUP_TEXT.match(line)
+        if m:
+            groups[m.group(2)] = {"groupDisplayId": m.group(2), "groupName": m.group(1)}
+    holiday_texts = [s.text for s in page.shapes.values() if HOLIDAY_HEADER.match(_lines(s.text)[0] if s.text else "")]
+    ctx = _Context(design, applets, queue_legends(page, applets), holiday_texts)
+    out = []
+    for a in applets:
+        convert_one = CONVERTERS.get(a.type)
+        if convert_one is None:
+            design.todo.append(f"'{a.name}': {KINDS.get(a.type, a.type)} applets are not converted yet: "
+                               "created empty")
+            settings, nxt = {}, {}
+        else:
+            settings, nxt = convert_one(ctx, a)
+        entry = {"name": a.name, "kind": KINDS.get(a.type, a.type), "type": a.type, "settings": settings, "next": nxt}
+        if a.name in ctx.create_only:
+            entry["createOnly"] = ctx.create_only[a.name]
+            design.todo.append(f"'{a.name}': created empty and not saved: {ctx.create_only[a.name]}")
+        if a.type == "ScheduleRouter":
+            entry["scheduleStatuses"] = [k.split(".", 1)[1] for k in nxt if k.startswith("ScheduleMappings.")]
+        if a.type == "ACD":
+            for g in settings["Groups"]:
+                groups.setdefault(g["DisplayId"], {"groupDisplayId": g["DisplayId"], "groupName": g["Name"]})
+        out.append(entry)
+    out += ctx.extra
+    design.groups = sorted(groups.values(), key=lambda g: g["groupDisplayId"])
+    acds = [e["name"] for e in out if e["type"] == "ACD"]
+    if acds:
+        design.todo.append(f"{len(acds)} ACDs: no music file is uploaded offline; visio-import uploads VCC's default "
+                           "music and sets its duration")
+        design.todo.append(f"{len(acds)} ACDs keep VCC's default ringing tone: upload the one the live plans use (a "
+                           "180-second file; all but NL's)")
+    design.todo.append(f"reporting group of the plan: not in the design (the live BE, LU and NL plans use the plan's "
+                       f"name, '{name}'; the CH plans 'CH Hotline Voice')")
+    # The initial applet: the one no connector leads to.
+    targets = {t for e in out for t in e["next"].values()}
+    starts = [e["name"] for e in out if e["name"] not in targets]
+    initial = starts[0] if len(starts) == 1 else None
+    if initial is None:
+        design.todo.append(f"initial applet: {len(starts)} applets have no connector leading to them "
+                           f"({', '.join(starts[:5])}): set it in the portal")
+    design.doc = {"format": export.FORMAT, "source": {"visio": page.name},
+                  "plan": {"name": name, "initialApplet": initial}, "applets": out,
+                  "requires": {"schedules": ctx.schedules, "groups": design.groups}}
+    _check_data_sources(design)
+    return design
+
+
+DEFAULT_MUSIC = "apps/audio/Easylife.wav"  # what a new ACD plays (acd_defaultAudio_Music.har)
+
+
+def wav_seconds(data: bytes) -> float:
+    """A RIFF/WAVE file's length: its data chunk over its byte rate (any encoding, e.g. VCC's A-law defaults)."""
+    if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        raise ValueError("not a WAVE file")
+    rate, pos = None, 12
+    while pos + 8 <= len(data):
+        cid, size = data[pos:pos + 4], int.from_bytes(data[pos + 4:pos + 8], "little")
+        if cid == b"fmt ":
+            rate = int.from_bytes(data[pos + 16:pos + 20], "little")
+        elif cid == b"data" and rate:
+            return size / rate
+        pos += 8 + size + (size & 1)
+    raise ValueError("no fmt or data chunk")
+
+
+def use_default_music(design: Design, data: bytes, file: str = "media/Easylife.wav") -> int:
+    """Upload VCC's default music to every ACD, with its duration (user, 2026-11-30: the live ACDs' music is the
+    default file uploaded again, 73 seconds, which VCC can only record with a file). Returns the seconds."""
+    seconds = int(wav_seconds(data))
+    acds = [a for a in design.doc["applets"] if a["type"] == "ACD"]
+    for a in acds:
+        a["settings"]["MusicDuration"] = str(seconds)
+        a["media"] = [m for m in a.get("media", []) if m["property"] != "MusicFile"] + [
+            {"property": "MusicFile", "file": file, "name": None}]
+    design.todo = [t for t in design.todo if "no music file is uploaded offline" not in t]
+    design.notes.append(f"{len(acds)} ACDs: VCC's default music ({DEFAULT_MUSIC.rsplit('/', 1)[1]}) is uploaded as their "
+                        f"music file, music duration {seconds} seconds, as in the live plans")
+    return seconds
+
+
+def _check_data_sources(design: Design) -> None:
+    """Data sources the plan reads that nothing in the design sets: named like one it sets is likely a typo."""
+    applets = design.doc["applets"]
+    set_by_design = {n.lower() for a in applets for n in export.data_sources_created(a)}
+    set_by_design |= {k.lower() for k in design.properties}
+    set_by_design |= {k.lower() for n in design.numbers for k in n["properties"]}
+    names = sorted({n for a in applets for n in export.data_sources_created(a)} | set(design.properties))
+    for a in applets:
+        for ds in sorted(export.data_sources_used(a)):
+            if ds.lower() in set_by_design or ds.lower() in SYSTEM_DATA_SOURCES or "|" in ds:
+                continue
+            near = difflib.get_close_matches(ds, names, n=1, cutoff=0.75)
+            if near:
+                design.todo.append(f"'{a['name']}' reads data source '{ds}', which nothing in the design sets: "
+                                   f"is '{near[0]}' meant?")
+
+
+def match_core_plans(design: Design, plan_names: list[str]) -> None:
+    """Point each route at the target account's plan of that name; a near name (a typo in the design, e.g.
+    "intially") is used with a note. Routes to plans the account lacks stay as drawn (import-plan creates
+    them without saving, with a warning)."""
+    for a in design.doc["applets"]:
+        if a["type"] != "Shim" or not a["settings"].get("TargetPlan"):
+            continue
+        want = a["settings"]["TargetPlan"]
+        if want in plan_names:
+            continue
+        near = difflib.get_close_matches(want, plan_names, n=1, cutoff=0.9)
+        if near:
+            a["settings"]["TargetPlan"] = near[0]
+            design.notes.append(f"'{a['name']}': routes to '{near[0]}' (the design says '{want}')")
+        else:
+            design.todo.append(f"'{a['name']}': Interaction Plan '{want}' does not exist in the target account")

@@ -117,6 +117,12 @@ BOT_APPLETS = ("AgentForce_AgentEscalationApplet", "AgentForce_InteractionPlanEs
 BOT_DATA_SOURCES = ("AgentForce_InteractionPlanDataSourceName", "AgentForce_AgentIdDataSourceName")
 BOT_SETTINGS = {"InteractionType", "Provider", "AgentForce_PstnNumber", "AgentForce_BotName", "AgentForce_SipSupport",
                 *BOT_DATA_SOURCES, "AgentForce_DigitalFallbackQueue", "BotProperties"}
+# Parameter mappings (virtualAssistantParameters.har): lists of {"Source", "Destination"}. To the VA: a data
+# source "$(name)" -> a VA parameter; back from the VA: a VA parameter -> "$(name)", a data source the
+# applet sets (VCC creates it on save, named as written inside the outer "$(...)", e.g. "$(abc)").
+VA_TO = "DataSourcesToVirtualAssistantParamsMapping"
+VA_BACK = "VirtualAssistantParamsToDataSourcesMapping"
+VA_DATA_SOURCE = re.compile(r"^\$\((.+)\)$")
 GUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 XML_DESTINATION = re.compile(r"<(?:Destination|ResponseCodeDestination)>([^<]+)</")
 SOQL_SELECT = re.compile(r"^\s*SELECT\s+(.+?)\s+FROM\s+(\w+)", re.I | re.S)
@@ -348,6 +354,11 @@ def data_sources_created(applet: dict) -> set[str]:
     found = {ds["Key"] for ds in s.get("DataSources") or [] if ds.get("Key")}
     if applet.get("type") == BOT_CONNECTOR:  # named in the editor; VCC creates them on save
         found.update(s[k] for k in BOT_DATA_SOURCES if s.get(k))
+    if applet.get("type") == VIRTUAL_ASSISTANT:  # what the VA hands back
+        for m in s.get(VA_BACK) or []:
+            hit = VA_DATA_SOURCE.match(str(m.get("Destination") or ""))
+            if hit:
+                found.add(hit.group(1))
     if applet.get("type") == COLLECT_INPUT and s.get("CollectToDataSource") and s.get("DataSource"):
         found.add(s["DataSource"])  # the collected digits; VCC creates a new data source by that name
     for text in _strings(s):
@@ -484,9 +495,12 @@ def virtual_assistant_problems(applet: dict) -> list[str]:
         v = s.get(key)
         if not isinstance(v, str) or not v or len(v) > 50:
             problems.append(f"Virtual Assistant {label} {v!r} is not 1 to 50 characters, which VCC requires")
-    for key in ("DataSourcesToVirtualAssistantParamsMapping", "VirtualAssistantParamsToDataSourcesMapping"):
-        if s.get(key):
-            problems.append(f"Virtual Assistant {key} has not been recorded yet")
+    for key, ds_side in ((VA_TO, "Source"), (VA_BACK, "Destination")):
+        for m in s.get(key) or []:
+            if not isinstance(m, dict) or set(m) != {"Source", "Destination"} or not m["Source"] or not m["Destination"]:
+                problems.append(f"Virtual Assistant {key} entry {m!r} is not a Source and a Destination")
+            elif not VA_DATA_SOURCE.match(m[ds_side]):
+                problems.append(f"Virtual Assistant {key}: {ds_side} {m[ds_side]!r} is not a data source \"$(name)\"")
     if set(nxt) - {"NextApplet", "FailureApplet"}:
         problems.append(f"Virtual Assistant connections {', '.join(sorted(set(nxt) - {'NextApplet', 'FailureApplet'}))} "
                         "have not been recorded yet")
@@ -520,7 +534,10 @@ def data_sources_used(applet: dict) -> set[str]:
     Salesforce update or create writes, and a Skill Tagger's dynamic skills and personal queue."""
     s = applet.get("settings", {})
     found = set()
+    va_back = {str(m.get("Destination")) for m in s.get(VA_BACK) or [] if isinstance(m, dict)}
     for text in _strings(s):
+        if applet.get("type") == VIRTUAL_ASSISTANT and text in va_back:
+            continue  # set by the applet, not read (see data_sources_created)
         found.update(PLACEHOLDER.findall(text))
     for rule in s.get("RoutingRules") or []:
         if rule.get("LeftHandDataSource"):

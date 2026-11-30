@@ -9,7 +9,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from vccflow import compare, export, har, importer, manager, poc
+from vccflow import compare, export, har, importer, manager, poc, visio, visio_plan
 from vccflow.auth import AuthError, TokenProvider
 from vccflow.config import ConfigError, MissingPortalAccount, list_account_names, load_account
 from vccflow.ipm import IpmClient, IpmError
@@ -357,6 +357,222 @@ def cmd_get(args: argparse.Namespace) -> None:
     _print_json(_client(args).get(args.path))
 
 
+def cmd_visio_inspect(args: argparse.Namespace) -> None:
+    """Show how vccflow reads a Visio design: per page, its applets, connections and detail boxes."""
+    path = Path(args.file)
+    if not path.exists():
+        raise ConfigError(f"{path} not found")
+    pages = visio.read_pages(path)
+    if args.page:
+        pages = [p for p in pages if p.name == args.page]
+        if not pages:
+            raise ConfigError(f"No page '{args.page}' in {path}")
+    for page in pages:
+        applets, notes = visio.page_applets(page)
+        print(f"=== page '{page.name}': {len(applets)} applets")
+        for a in sorted(applets, key=lambda x: (x.type, x.name.lower())):
+            print(f"  [{a.type}] {a.name}" + (f"  (jumps to '{a.core_target}')" if a.core_target else ""))
+            for label, target in a.next:
+                print(f"      --{label or ''}--> {target}")
+            for d in a.details:
+                d = d.replace("\n", " / ")
+                print(f"      | {d[:args.width]}{'…' if len(d) > args.width else ''}")
+        for n in notes:
+            print(f"  NOTE: {n}")
+
+
+def _design(args: argparse.Namespace) -> "visio_plan.Design":
+    path = Path(args.file)
+    if not path.exists():
+        raise ConfigError(f"{path} not found")
+    pages = [p for p in visio.read_pages(path) if p.name == args.page]
+    if not pages:
+        raise ConfigError(f"No page '{args.page}' in {path}")
+    applets, notes = visio.page_applets(pages[0])
+    return visio_plan.convert(pages[0], applets, notes)
+
+
+def _write_design(design: "visio_plan.Design", out: Path) -> None:
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "plan.json").write_text(json.dumps(design.doc, indent=2, ensure_ascii=False), encoding="utf-8")
+    rest = {"page": design.page, "plan": design.plan_name, "properties": design.properties, "skills": design.skills,
+            "groups": design.groups, "numbers": design.numbers, "todo": design.todo, "notes": design.notes}
+    (out / "design.json").write_text(json.dumps(rest, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def _print_design(design: "visio_plan.Design") -> None:
+    types: dict[str, int] = {}
+    for a in design.doc["applets"]:
+        types[a["kind"]] = types.get(a["kind"], 0) + 1
+    print(f"Interaction Plan '{design.plan_name}' from page '{design.page}': "
+          f"{importer.count(len(design.doc['applets']), 'applet')} ("
+          + ", ".join(f"{n} {k}" for k, n in sorted(types.items())) + ")")
+    print(f"  initial applet: {design.doc['plan'].get('initialApplet')}")
+    print("  plan data sources: " + (", ".join(f"{k} = {v}" for k, v in design.properties.items()) or "none"))
+    print("  skills: " + (", ".join(design.skills) or "none listed"))
+    print("  groups: " + ", ".join(f"{g['groupName']} ({g['groupDisplayId']})" for g in design.groups))
+    print("  schedules: " + ", ".join(s["name"] for s in design.doc["requires"]["schedules"]))
+    for n in design.numbers:
+        props = ", ".join(f"{k} = {v}" for k, v in n["properties"].items())
+        print(f"  number +{n['address']} ({n['account'] or '?'} account): {props}")
+
+
+def _print_design_lists(design: "visio_plan.Design") -> None:
+    if design.notes:
+        print(f"\nHow the design was read ({importer.count(len(design.notes), 'note')}):")
+        for n in design.notes:
+            print(f"  NOTE: {n}")
+    if design.todo:
+        print(f"\nNot set: {importer.count(len(design.todo), 'setting')} the design does not give (set them in the portal):")
+        for t in design.todo:
+            print(f"  WARNING: {t}")
+
+
+def cmd_visio_to_plan(args: argparse.Namespace) -> None:
+    """Convert a design page into plan.json (for import-plan) and design.json, offline."""
+    design = _design(args)
+    out = Path(args.out) if args.out else Path("exports") / "visio" / design.plan_name
+    _write_design(design, out)
+    _print_design(design)
+    _print_design_lists(design)
+    print(f"\nSaved {out / 'plan.json'} and {out / 'design.json'}")
+
+
+def cmd_visio_import(args: argparse.Namespace) -> None:
+    """Create (or complete) an Interaction Plan from a Visio design page in an account."""
+    from vccflow.plan_admin import PlanAdmin, merge_properties
+
+    design = _design(args)
+    account = load_account(args.account, Path(args.config))
+    portal = PortalClient(account)
+    admin = PlanAdmin(account)
+    created: list[str] = []
+    plans = admin.list_plans()
+    visio_plan.match_core_plans(design, [p["name"] for p in plans])
+    if args.leave_out_salesforce:
+        for a in design.doc["applets"]:
+            if a["type"] == "DataRetriever" and a["settings"].get("DataProvider") == "Salesforce":
+                a["type"] = "LeftOutSalesforce"
+                design.todo.append(f"'{a['name']}': Salesforce Data Connector left out (--leave-out-salesforce)")
+    out = Path(args.out) if args.out else Path("exports") / account.name / "visio" / design.plan_name
+    if any(a["type"] == "ACD" for a in design.doc["applets"]):
+        music = portal.download_recording(visio_plan.DEFAULT_MUSIC)
+        (out / "media").mkdir(parents=True, exist_ok=True)
+        (out / "media" / "Easylife.wav").write_bytes(music)
+        visio_plan.use_default_music(design, music)
+    _write_design(design, out)
+    _print_design(design)
+    print()
+    dry = args.dry_run
+    # 1. The plan and its data sources.
+    plan = next((p for p in plans if p.get("name") == design.plan_name), None)
+    if plan is None:
+        what = ", ".join(f"{k} = {v}" for k, v in design.properties.items()) or "no data sources"
+        if dry:
+            print(f"Interaction Plan '{design.plan_name}' does not exist in '{account.name}': it would be created "
+                  f"({what})")
+        else:
+            plan = admin.create_plan(design.plan_name, design.properties)
+            created.append(f"Interaction Plan '{design.plan_name}' ({what})")
+            print(f"NEW INTERACTION PLAN: '{design.plan_name}' is created in '{account.name}' ({what})")
+    else:
+        props, changes = merge_properties(plan.get("interactionProperties"), design.properties)
+        if changes and not dry:
+            plan = admin.update_plan(plan, interactionProperties=props)
+        for c in changes:
+            print(f"Plan data source {c}" + (" (dry run: not saved)" if dry else ""))
+        if not changes:
+            print(f"Interaction Plan '{design.plan_name}' exists with the design's data sources")
+    # 2. The skills the design lists (dynamic skills name them through data sources: import-plan cannot
+    # see them).
+    if design.skills:
+        skills_api = SkillsClient(account)
+        have = {s.lower() for s in skills_api.names()}
+        missing = [s for s in design.skills if s.lower() not in have]
+        for s in missing:
+            if dry:
+                print(f"Skill '{s}' does not exist in '{account.name}': it would be created")
+            else:
+                skills_api.create(s)
+                created.append(f"skill '{s}'")
+                print(f"NEW SKILL: '{s}' is created in '{account.name}'")
+    # 3. The applets, with the groups and schedule they need (import-plan creates and reports them).
+    if plan is None:
+        print("\nDry run: the plan does not exist yet, so its applets are not checked against it.")
+        _visio_missing(account, design)
+    else:
+        lines: list[str] = []
+
+        def log(m: str) -> None:
+            lines.append(m)
+            print(m)
+        diffs = importer.import_plan(portal, out, plan["id"], design.plan_name, dry_run=dry,
+                                     skip_unsupported=args.leave_out_salesforce, log=log,
+                                     skills=SkillsClient(account), groups=GroupsClient(account),
+                                     schedules=SchedulesClient(account))
+        created += [m.strip()[len("NEW "):] for m in lines if m.strip().startswith("NEW ") and not dry]
+        if diffs:
+            print("WARNING: the plan read back differs from the design's plan.json:")
+            for d in diffs:
+                print(f"  {d}")
+    # 4. The phone numbers: destinations and mappings.
+    _visio_numbers(admin, design, plan, account, dry)
+    _print_design_lists(design)
+    if created:
+        print(f"\nCreated in '{account.name}':")
+        for c in created:
+            print(f"  {c}")
+    print("\nDry run: nothing was changed." if dry else f"\nSaved the converted plan in {out}")
+
+
+def _visio_missing(account, design: "visio_plan.Design") -> None:
+    """On a dry run without the plan: which groups and schedules the import would create."""
+    groups = {(g["groupDisplayId"], g["groupName"]) for g in GroupsClient(account).list()}
+    names = {g[1] for g in groups}
+    for g in design.groups:
+        if (g["groupDisplayId"], g["groupName"]) not in groups:
+            how = "exists with another ID" if g["groupName"] in names else "would be created"
+            print(f"Group '{g['groupName']}' ({g['groupDisplayId']}) {how}")
+    have = {s["name"] for s in SchedulesClient(account).list()}
+    for s in design.doc["requires"]["schedules"]:
+        if s["name"] not in have:
+            print(f"Schedule '{s['name']}' would be created ({', '.join(s['targets'])})")
+
+
+def _visio_numbers(admin, design: "visio_plan.Design", plan: dict | None, account, dry: bool) -> None:
+    """The design's phone numbers: they must be PSTN destinations of the account. Their data sources are set
+    on the destination where the plan does not already set the same value (user, 2026-11-30); a mapping to
+    the plan is reported, not created."""
+    from vccflow.plan_admin import merge_properties
+
+    if not design.numbers:
+        return
+    pstn = {d.get("address"): d for d in admin.list_destinations("pstn")}
+    mapped = {}
+    for m in admin.list_mappings():
+        for c in ((m.get("rules") or {}).get("toAddress") or {}).get("channelAddresses") or []:
+            mapped.setdefault(c.get("address"), []).append(m.get("name"))
+    for n in design.numbers:
+        number = f"+{n['address']} ({n['account'] or '?'} account)"
+        dest = pstn.get(n["address"])
+        if dest is None:
+            design.todo.append(f"number {number} is not a PSTN destination of '{account.name}': its data sources "
+                               f"({', '.join(f'{k} = {v}' for k, v in n['properties'].items())}) and its mapping "
+                               "are not set")
+            continue
+        wanted = {k: v for k, v in n["properties"].items() if design.properties.get(k) != v}
+        props, changes = merge_properties(dest.get("interactionProperties"), wanted)
+        if changes and not dry:
+            admin.update_destination(dest, props)
+        for c in changes:
+            print(f"Destination {number}: data source {c}" + (" (dry run: not saved)" if dry else ""))
+        if mapped.get(n["address"]):
+            design.todo.append(f"destination {number} is already mapped ({', '.join(mapped[n['address']])}): "
+                               f"map it to '{design.plan_name}' in the portal if the design replaces that")
+        else:
+            design.todo.append(f"destination {number} has no mapping: map it to '{design.plan_name}'")
+
+
 def cmd_har(args: argparse.Namespace) -> None:
     har_path = Path(args.file)
     if not har_path.exists():
@@ -533,6 +749,26 @@ def build_parser() -> argparse.ArgumentParser:
     p = with_account(sub.add_parser("get", help="raw GET on any IPM path, for exploring the API"))
     p.add_argument("path", help="path under /ipm, e.g. mappings")
     p.set_defaults(func=cmd_get)
+
+    p = sub.add_parser("visio-inspect", help="show the applets a Visio design describes, per page (offline)")
+    p.add_argument("file", help="a .vsdx file, e.g. \"exports/Visio-Viessmann/VCC Interaction Plan FR.vsdx\"")
+    p.add_argument("--page", help="only this page")
+    p.add_argument("--width", type=int, default=160, help="characters shown of each detail box (default 160)")
+    p.set_defaults(func=cmd_visio_inspect)
+    p = sub.add_parser("visio-to-plan", help="convert a Visio design page into plan.json for import-plan (offline)")
+    p.add_argument("file", help="a .vsdx file")
+    p.add_argument("--page", required=True, help="the page to convert")
+    p.add_argument("--out", help="output folder (default: exports/visio/<plan name>)")
+    p.set_defaults(func=cmd_visio_to_plan)
+    p = with_account(sub.add_parser("visio-import", help="create an Interaction Plan from a Visio design page "
+                                                         "(writes: plan, data sources, skills, groups, schedules)"))
+    p.add_argument("file", help="a .vsdx file")
+    p.add_argument("--page", required=True, help="the page to convert")
+    p.add_argument("--dry-run", action="store_true", help="show what would be created, without writing")
+    p.add_argument("--leave-out-salesforce", action="store_true",
+                   help="leave out the Salesforce Data Connectors (accounts without Salesforce access)")
+    p.add_argument("--out", help="folder for the converted plan (default: exports/<account>/visio/<plan name>)")
+    p.set_defaults(func=cmd_visio_import)
 
     p = sub.add_parser("har", help="sanitize a browser HAR recording and list its API calls (offline)")
     p.add_argument("file", help="HAR file, e.g. exports/HAR/architect.har")
