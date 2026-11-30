@@ -600,7 +600,8 @@ def data_connector(ctx: _Context, a: Applet) -> tuple[dict, dict]:
     ctx.note(a, f"Salesforce field names from the design's labels: {', '.join(p['CrmField'] for p in params)} "
                 "(a label 'X ID' is the record ID; others get __c): check them")
     return ({**copy.deepcopy(DC_UPDATE_DEFAULTS), "ResponseItems": [f"{obj}|Id"], "MatchObjectName": obj,
-             "CrmCreationViewModel": {"CrmObjectParameters": params}}, nxt)
+             # VCC stores the fields sorted by name (Viessmann-test, 2026-11-30).
+             "CrmCreationViewModel": {"CrmObjectParameters": sorted(params, key=lambda p: p["CrmField"])}}, nxt)
 
 
 def acd(ctx: _Context, a: Applet) -> tuple[dict, dict]:

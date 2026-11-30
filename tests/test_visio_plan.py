@@ -6,7 +6,7 @@ import pytest
 
 from vccflow import importer, visio, visio_plan
 from vccflow.config import Account
-from vccflow.plan_admin import PlanAdmin, PlanAdminError, merge_properties
+from vccflow.plan_admin import PlanAdmin, PlanAdminError, merge_properties, numbers_to_map
 from vccflow.visio import Page, Shape
 
 COLOUR = {t: c for c, t in visio.VIESSMANN_COLOURS.items()}
@@ -393,3 +393,15 @@ def test_the_default_music_is_uploaded_to_every_acd_with_its_duration():
     assert acd["settings"]["MusicDuration"] == "73"
     assert acd["media"] == [{"property": "MusicFile", "file": "media/Easylife.wav", "name": None}]
     assert not any("no music file is uploaded offline" in t for t in design.todo)
+
+
+def test_numbers_with_only_their_implicit_mapping_are_mapped_to_the_plan():
+    def mapping(name, plan, address, implicit=False):
+        return {"name": name, "interactionPlan": plan, "tags": ["Implicit"] if implicit else None,
+                "rules": {"toAddress": {"type": "List", "channelAddresses": [{"channelType": "Pstn", "address": address}]}}}
+    mappings = [mapping("Implicit mapping for 1", "ph1", "1", True), mapping("Implicit mapping for 2", "ph2", "2", True),
+                mapping("FR", "fr", "2"), mapping("Implicit mapping for 3", "ph3", "3", True), mapping("Other", "x", "3")]
+    take, notes = numbers_to_map(["1", "2", "3"], mappings, "fr")
+    assert take == ["1"]
+    assert notes == ["+2 is already mapped to the plan",
+                     "WARNING: +3 is mapped to another plan (Other): not mapped; change it in the portal"]

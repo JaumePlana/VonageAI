@@ -61,6 +61,32 @@ def merge_properties(current: list[dict] | None, wanted: dict[str, str]) -> tupl
     return out, changes
 
 
+def numbers_to_map(addresses: list[str], mappings: list[dict], plan_id: str) -> tuple[list[str], list[str]]:
+    """Which PSTN numbers a new mapping to the plan should take; and why the others are left.
+
+    A number already mapped to the plan is left. One with only its implicit mapping (tags "Implicit", priority
+    100: every number has one, to the placeholder plan named after it) is taken: the new mapping, priority
+    200 as the page gives, comes first. One with another explicit mapping is left with a warning: two
+    mappings of the same priority would compete."""
+    take, notes = [], []
+    for address in addresses:
+        mine = [m for m in mappings if address in _addresses(m)]
+        explicit = [m for m in mine if "Implicit" not in (m.get("tags") or [])]
+        if any(m.get("interactionPlan") == plan_id for m in mine):
+            notes.append(f"+{address} is already mapped to the plan")
+        elif explicit:
+            others = ", ".join(m.get("name", "?") for m in explicit)
+            notes.append(f"WARNING: +{address} is mapped to another plan ({others}): not mapped; change it in the portal")
+        else:
+            take.append(address)
+    return take, notes
+
+
+def _addresses(mapping: dict) -> list[str]:
+    rules = (mapping.get("rules") or {}).get("toAddress") or {}
+    return [c.get("address") for c in rules.get("channelAddresses") or []]
+
+
 class PlanAdmin(ScopedApi):
     error = PlanAdminError
     what = "Interaction Plan management"

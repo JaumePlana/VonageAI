@@ -466,6 +466,14 @@ def cmd_visio_import(args: argparse.Namespace) -> None:
     dry = args.dry_run
     # 1. The plan and its data sources.
     plan = next((p for p in plans if p.get("name") == design.plan_name), None)
+    if args.numbers_only:  # only the phone numbers: destinations' data sources and mappings
+        if plan is None:
+            raise PortalError(f"Interaction Plan '{design.plan_name}' does not exist in '{account.name}'")
+        _visio_numbers(admin, design, plan, account, dry, not args.skip_mapping)
+        _print_design_lists(design)
+        if dry:
+            print("\nDry run: nothing was changed.")
+        return
     if plan is None:
         what = ", ".join(f"{k} = {v}" for k, v in design.properties.items()) or "no data sources"
         if dry:
@@ -516,7 +524,7 @@ def cmd_visio_import(args: argparse.Namespace) -> None:
             for d in diffs:
                 print(f"  {d}")
     # 4. The phone numbers: destinations and mappings.
-    _visio_numbers(admin, design, plan, account, dry)
+    _visio_numbers(admin, design, plan, account, dry, not args.skip_mapping)
     _print_design_lists(design)
     if created:
         print(f"\nCreated in '{account.name}':")
@@ -539,11 +547,13 @@ def _visio_missing(account, design: "visio_plan.Design") -> None:
             print(f"Schedule '{s['name']}' would be created ({', '.join(s['targets'])})")
 
 
-def _visio_numbers(admin, design: "visio_plan.Design", plan: dict | None, account, dry: bool) -> None:
+def _visio_numbers(admin, design: "visio_plan.Design", plan: dict | None, account, dry: bool,
+                   map_numbers: bool = True) -> None:
     """The design's phone numbers: they must be PSTN destinations of the account. Their data sources are set
-    on the destination where the plan does not already set the same value (user, 2026-11-30); a mapping to
-    the plan is reported, not created."""
-    from vccflow.plan_admin import merge_properties
+    on the destination where the plan does not already set the same value (user, 2026-11-30). Unless
+    map_numbers is off (--skip-mapping), one mapping named after the plan takes the numbers (by default, user
+    2026-11-30; see plan_admin.numbers_to_map)."""
+    from vccflow.plan_admin import merge_properties, numbers_to_map
 
     if not design.numbers:
         return
@@ -566,11 +576,30 @@ def _visio_numbers(admin, design: "visio_plan.Design", plan: dict | None, accoun
             admin.update_destination(dest, props)
         for c in changes:
             print(f"Destination {number}: data source {c}" + (" (dry run: not saved)" if dry else ""))
-        if mapped.get(n["address"]):
-            design.todo.append(f"destination {number} is already mapped ({', '.join(mapped[n['address']])}): "
-                               f"map it to '{design.plan_name}' in the portal if the design replaces that")
+        if not map_numbers:
+            design.todo.append(f"destination {number} is mapped to {', '.join(mapped.get(n['address']) or ['nothing'])}: "
+                               f"map it to '{design.plan_name}' (not mapped: --skip-mapping)")
+    there = [n["address"] for n in design.numbers if n["address"] in pstn]
+    if not map_numbers or not there:
+        return
+    if plan is None:
+        print(f"Mapping: numbers {', '.join('+' + a for a in there)} would be mapped to '{design.plan_name}'")
+        return
+    take, notes = numbers_to_map(there, admin.list_mappings(), plan["id"])
+    for note in notes:
+        if note.startswith("WARNING: "):
+            design.todo.append(note[len("WARNING: "):])
         else:
-            design.todo.append(f"destination {number} has no mapping: map it to '{design.plan_name}'")
+            print(f"Mapping: {note}")
+    if not take:
+        return
+    numbers = ", ".join("+" + a for a in take)
+    if dry:
+        print(f"Mapping '{design.plan_name}' would be created: {numbers} -> '{design.plan_name}'")
+        return
+    admin.create_mapping(design.plan_name, plan["id"], [("Pstn", a) for a in take],
+                         description=f"From the Visio design, page '{design.page}'")
+    print(f"NEW MAPPING: '{design.plan_name}' is created in '{account.name}': {numbers} -> '{design.plan_name}'")
 
 
 def cmd_har(args: argparse.Namespace) -> None:
@@ -767,6 +796,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="show what would be created, without writing")
     p.add_argument("--leave-out-salesforce", action="store_true",
                    help="leave out the Salesforce Data Connectors (accounts without Salesforce access)")
+    p.add_argument("--skip-mapping", action="store_true",
+                   help="do not map the design's phone numbers to the plan (by default one new mapping takes them)")
+    p.add_argument("--numbers-only", action="store_true",
+                   help="only the phone numbers of an existing plan: destinations' data sources and mapping")
     p.add_argument("--out", help="folder for the converted plan (default: exports/<account>/visio/<plan name>)")
     p.set_defaults(func=cmd_visio_import)
 
