@@ -208,17 +208,18 @@ def test_a_virtual_assistant_maps_its_parameters_and_a_misnamed_data_source_is_f
                   "DataSource back from VA\nVA_SerialNumber = $(Vonage_CallerInputSerialNumber)")
     d.link(sds, va)
     design = d.design()
-    s = by_name(design)["VA SerialNumber FR"]["settings"]
-    assert s["DataSourcesToVirtualAssistantParamsMapping"] == [
-        {"Source": "$(CallGuid)", "Destination": "VCC_GUID"},
-        {"Source": "$(VirtualAssistant_Source)", "Destination": "VCC_VirtualAssistans_Source"}]
-    assert s["VirtualAssistantParamsToDataSourcesMapping"] == [
-        {"Source": "VA_SerialNumber", "Destination": "$(Vonage_CallerInputSerialNumber)"}]
-    # ID, number and API key are required and not in the design: created empty, not saved (user).
+    # Saved with placeholders and its connections; the mappings are listed to add in the portal (user).
     va = by_name(design)["VA SerialNumber FR"]
-    assert va["createOnly"].startswith("the design gives neither its ID, number nor API key")
-    assert "$(CallGuid) -> VCC_GUID" in va["createOnly"]
-    assert "VirtualAgentId" not in va["settings"] and importer.unsupported_reason(va) is None
+    s = va["settings"]
+    assert s["VirtualAgentId"] == "SET-IN-PORTAL" and s["VonageAiAgentPhoneNumber"] == "$(SET-IN-PORTAL VA Number)"
+    assert s["DataSourcesToVirtualAssistantParamsMapping"] is None and "createOnly" not in va
+    assert importer.unsupported_reason(va) is None
+    todo = next(t for t in design.todo if t.startswith("'VA SerialNumber FR': replace the placeholders"))
+    assert ("then add the mappings $(CallGuid) -> VCC_GUID, $(VirtualAssistant_Source) -> VCC_VirtualAssistans_Source, "
+            "VA_SerialNumber -> $(Vonage_CallerInputSerialNumber)") in todo
+    # The placeholder number is not a data source to look for.
+    from vccflow import export
+    assert "SET-IN-PORTAL VA Number" not in export.data_sources_used(va)
     assert ("'VA SerialNumber FR' reads data source 'VirtualAssistant_Source', which nothing in the design sets: is "
             "'VCC_VirtualAssistant_Source' meant?") in design.todo
 
@@ -405,3 +406,50 @@ def test_numbers_with_only_their_implicit_mapping_are_mapped_to_the_plan():
     assert take == ["1"]
     assert notes == ["+2 is already mapped to the plan",
                      "WARNING: +3 is mapped to another plan (Other): not mapped; change it in the portal"]
+
+
+def test_acds_get_silence_without_announcements_and_the_countrys_ringing_tone(tmp_path):
+    (tmp_path / "Silence.wav").write_bytes(b"RIFF-silence")
+    (tmp_path / "Ringing_FR.wav").write_bytes(b"RIFF-ringing")
+    d = Drawing()
+    d.add(HEADER, 100, 100, None, 6, 6)
+    d.applet("ACD", "Queue Music Only", 0, 0, "Group: FR Service (3301)")
+    q = d.applet("ACD", "Queue Announced", 10, 0, "Group: FR Dispatching (3303)")
+    d.add("2", 9.4, -0.4, visio.MARKER_FILL, 0.3, 0.3)
+    d.add("2", 40, 40, visio.MARKER_FILL, 0.3, 0.3)
+    d.add("Queue Announcements\nName: WaitingQueue2a", 43, 40, visio.MARKER_FILL, 2, 0.3)
+    design = d.design()
+    files = visio_plan.use_media_folder(design, tmp_path)
+    assert sorted(f for f, _ in files) == ["media/Ringing_FR.wav", "media/Silence.wav"]
+    s = by_name(design)
+    assert {m["property"]: m["file"] for m in s["Queue Music Only"]["media"]} == {
+        "Announcement1": "media/Silence.wav", "RingingAnnouncement": "media/Ringing_FR.wav"}
+    assert {m["property"] for m in s["Queue Announced"]["media"]} == {"RingingAnnouncement"}
+    assert not any("default ringing tone" in t for t in design.todo)
+
+
+def test_without_the_countrys_ringing_tone_it_is_warned_about(tmp_path):
+    d = Drawing()
+    d.add(HEADER, 100, 100, None, 6, 6)
+    d.applet("ACD", "Queue A", 0, 0, "Group: FR Service (3301)")
+    design = d.design()
+    visio_plan.use_media_folder(design, tmp_path)
+    assert any("keep VCC's default ringing tone: no Ringing_<RoutingCountry>.wav" in t for t in design.todo)
+    assert any("Silence.wav is missing" in t for t in design.todo)
+
+
+def test_a_value_built_from_the_data_source_itself_is_expanded():
+    # FR, 2026-12-01: the numbers set Team = "Service"; "Set Audio Files" sets Team = "$(RoutingCountry) $(Team)",
+    # so the routers rightly compare "FR Service".
+    d = Drawing()
+    d.add(HEADER, 100, 100, None, 6, 6)
+    d.add("+33387291981 (FR Service Voice)\nData Source | Value\nTeam | Service", 50, 50, None, 3, 1)
+    s = d.applet("SetDataSource", "Set Team", 0, 0, "Data Source | Value\nTeam | $(RoutingCountry) $(Team)")
+    r = d.applet("DataRouter", "Check Team", 10, 0, "Data Source:\nTeam\nequals:\nFR Service")
+    t = d.applet("SetDataSource", "Set T", 20, 0, "Data Source | Value\nX | 1")
+    d.link(s, r)
+    d.link(r, t, "FR Service")
+    d.link(r, t, "Default")
+    design = d.design()
+    assert not any("compares Team" in x for x in design.todo)
+    assert design.numbers[0]["label"] == "FR Service Voice"

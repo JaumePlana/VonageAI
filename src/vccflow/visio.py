@@ -212,13 +212,21 @@ def _overlapping_labels(page: Page, by_shape: dict[str, Applet], notes: list[str
         a, b = by_shape.get(src), by_shape.get(dst)
         if label or not a or not b or ends[i] is None:
             continue
-        found = {lab for j, (s2, d2, lab) in enumerate(page.connectors)
+        found = [(math.dist((a.shape.x, a.shape.y), (by_shape[s2].shape.x, by_shape[s2].shape.y)), lab,
+                  by_shape[s2].name)
+                 for j, (s2, d2, lab) in enumerate(page.connectors)
                  if lab and d2 == dst and ends[j] is not None and by_shape.get(s2) is not None
-                 and by_shape[s2].type == a.type and math.dist(ends[i], ends[j]) <= close}
-        if len(found) == 1:
-            labels[i] = found.pop()
+                 and by_shape[s2].type == a.type and math.dist(ends[i], ends[j]) <= close]
+        if not found:
+            continue
+        _, labels[i], source = min(found)
+        if len({lab for _, lab, _ in found}) == 1:
             notes.append(f"the connector from '{a.name}' to '{b.name}' has no label: it is drawn over one labelled "
                          f"'{labels[i]}', which it takes")
+        else:  # FR, 2026-12-01: "Queue Length = 3" (Dispatching) and "= 15" (SpareParts) end at the same point
+            notes.append(f"the connector from '{a.name}' to '{b.name}' has no label: it is drawn over several "
+                         f"({', '.join(sorted({repr(lab) for _, lab, _ in found}))}); it takes '{labels[i]}', the "
+                         f"label of the nearest applet's, '{source}'")
     return labels
 
 

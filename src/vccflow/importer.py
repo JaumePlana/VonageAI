@@ -555,7 +555,7 @@ def _comparable(applet: dict) -> dict:
         "type": applet.get("type"),
         "settings": settings,
         "next": applet.get("next", {}),
-        "media": [(m["property"], m.get("name")) for m in applet.get("media", [])],
+        "media": sorted((m["property"], m.get("name") or "") for m in applet.get("media", [])),  # any order
     }
 
 

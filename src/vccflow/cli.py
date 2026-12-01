@@ -400,6 +400,13 @@ def _write_design(design: "visio_plan.Design", out: Path) -> None:
     (out / "design.json").write_text(json.dumps(rest, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+def _copy_media(design: "visio_plan.Design", media: Path, out: Path) -> None:
+    """The ACD audio of the media folder (visio_plan.use_media_folder), copied next to plan.json."""
+    for target, source in visio_plan.use_media_folder(design, media):
+        (out / target).parent.mkdir(parents=True, exist_ok=True)
+        (out / target).write_bytes(source.read_bytes())
+
+
 def _print_design(design: "visio_plan.Design") -> None:
     types: dict[str, int] = {}
     for a in design.doc["applets"]:
@@ -432,6 +439,7 @@ def cmd_visio_to_plan(args: argparse.Namespace) -> None:
     """Convert a design page into plan.json (for import-plan) and design.json, offline."""
     design = _design(args)
     out = Path(args.out) if args.out else Path("exports") / "visio" / design.plan_name
+    _copy_media(design, Path(args.media), out)
     _write_design(design, out)
     _print_design(design)
     _print_design_lists(design)
@@ -460,6 +468,7 @@ def cmd_visio_import(args: argparse.Namespace) -> None:
         (out / "media").mkdir(parents=True, exist_ok=True)
         (out / "media" / "Easylife.wav").write_bytes(music)
         visio_plan.use_default_music(design, music)
+    _copy_media(design, Path(args.media), out)
     _write_design(design, out)
     _print_design(design)
     print()
@@ -572,10 +581,15 @@ def _visio_numbers(admin, design: "visio_plan.Design", plan: dict | None, accoun
             continue
         wanted = {k: v for k, v in n["properties"].items() if design.properties.get(k) != v}
         props, changes = merge_properties(dest.get("interactionProperties"), wanted)
+        changes = [f"data source {c}" for c in changes]
+        # The name in brackets next to the number is the destination's name (user, 2026-12-01).
+        if n["label"] and n["label"] != dest.get("name"):
+            changes.insert(0, f"name changed from {dest.get('name')!r} to {n['label']!r}")
+            dest = {**dest, "name": n["label"]}
         if changes and not dry:
             admin.update_destination(dest, props)
         for c in changes:
-            print(f"Destination {number}: data source {c}" + (" (dry run: not saved)" if dry else ""))
+            print(f"Destination {number}: {c}" + (" (dry run: not saved)" if dry else ""))
         if not map_numbers:
             design.todo.append(f"destination {number} is mapped to {', '.join(mapped.get(n['address']) or ['nothing'])}: "
                                f"map it to '{design.plan_name}' (not mapped: --skip-mapping)")
@@ -788,6 +802,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("file", help="a .vsdx file")
     p.add_argument("--page", required=True, help="the page to convert")
     p.add_argument("--out", help="output folder (default: exports/visio/<plan name>)")
+    p.add_argument("--media", default="Media", help="folder of Silence.wav and Ringing_<RoutingCountry>.wav (default: Media)")
     p.set_defaults(func=cmd_visio_to_plan)
     p = with_account(sub.add_parser("visio-import", help="create an Interaction Plan from a Visio design page "
                                                          "(writes: plan, data sources, skills, groups, schedules)"))
@@ -796,6 +811,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="show what would be created, without writing")
     p.add_argument("--leave-out-salesforce", action="store_true",
                    help="leave out the Salesforce Data Connectors (accounts without Salesforce access)")
+    p.add_argument("--media", default="Media", help="folder of Silence.wav and Ringing_<RoutingCountry>.wav (default: Media)")
     p.add_argument("--skip-mapping", action="store_true",
                    help="do not map the design's phone numbers to the plan (by default one new mapping takes them)")
     p.add_argument("--numbers-only", action="store_true",

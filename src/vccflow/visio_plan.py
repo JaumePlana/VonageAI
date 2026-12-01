@@ -14,6 +14,7 @@ import copy
 import difflib
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from datetime import date
 
 from vccflow import export
@@ -201,7 +202,8 @@ class _Context:
         self.design, self.applets, self.legends, self.holidays = design, applets, legends, holidays
         self.schedules: list[dict] = []
         self.create_only: dict[str, str] = {}  # applet -> why it is created empty and not saved
-        self.extra: list[dict] = []  # applets the design implies but does not draw (failure Set Data Sources)
+        self.extra: list[dict] = []
+        self.va_mappings: dict[str, tuple[list, list]] = {}  # VA -> its mappings (to the VA, back), not saved  # applets the design implies but does not draw (failure Set Data Sources)
 
     def todo(self, applet: Applet, text: str) -> None:
         self.design.todo.append(f"'{applet.name}': {text}")
@@ -344,6 +346,15 @@ def _sds_values(ctx: _Context) -> dict[str, set[str]]:
     for n in ctx.design.numbers:
         for k, v in n["properties"].items():
             values.setdefault(k, set()).add(v)
+    # A value built from data sources ("FR $(Team)", from "Team | $(RoutingCountry) $(Team)"): with their
+    # plain values filled in ("FR Service", ...).
+    plain = {k: {v for v in vs if "$(" not in v} for k, vs in values.items()}
+    for k, vs in values.items():
+        for v in [v for v in vs if "$(" in v]:
+            names = re.findall(r"\$\(([^()]+)\)", v)
+            if len(names) == 1 and plain.get(names[0]):
+                vs.discard(v)
+                vs.update(v.replace(f"$({names[0]})", x) for x in plain[names[0]])
     return values
 
 
@@ -668,20 +679,23 @@ def virtual_assistant(ctx: _Context, a: Applet) -> tuple[dict, dict]:
             continue
         left, right = line.split("=", 1)
         section.append({"Source": left.strip(), "Destination": right.strip()})
-    # ID, number and API key are required and not in the design; the parameter mappings need them too (VCC
-    # reads the VA's parameters with them). So the applet is created empty (user, 2026-11-30).
+    # ID, number and API key are required and not in the design: saved as placeholders, with its next and
+    # failure applets (user, 2026-12-01). The parameter mappings are not saved: VCC reads the VA's
+    # parameters with a real ID and key; they are listed to add in the portal.
     mappings = [f"{m['Source']} -> {m['Destination']}" for m in to_va + back]
-    ctx.create_only[a.name] = ("the design gives neither its ID, number nor API key, which VCC requires (the live "
-                               "VAs all use ID 67d2c9cb67768133b9d79ec8, number +4964522159744, region EU)"
-                               + (f"; then map {', '.join(mappings)}" if mappings else ""))
+    ctx.va_mappings[a.name] = (to_va, back)
+    ctx.todo(a, f"replace the placeholders: ID '{export.VA_KEY_PLACEHOLDER}', number {export.VA_NUMBER_PLACEHOLDER} "
+                f"and API key '{export.VA_KEY_PLACEHOLDER}' (the live VAs all use ID 67d2c9cb67768133b9d79ec8, number "
+                "+4964522159744, region EU)" + (f"; then add the mappings {', '.join(mappings)}" if mappings else ""))
     nxt = {}
     for label, target in a.next:
         if label.lower() in ("failure", "fail"):
             nxt["FailureApplet"] = target
         else:
             nxt["NextApplet"] = target
-    return ({"DataSourcesToVirtualAssistantParamsMapping": to_va, "VirtualAssistantParamsToDataSourcesMapping": back,
-             **VA_DEFAULTS}, nxt)
+    return ({"DataSourcesToVirtualAssistantParamsMapping": None, "VirtualAssistantParamsToDataSourcesMapping": None,
+             "VirtualAgentId": export.VA_KEY_PLACEHOLDER, "VonageAiAgentPhoneNumber": export.VA_NUMBER_PLACEHOLDER,
+             **VA_DEFAULTS, "VonageAiKeySet": True}, nxt)
 
 
 CONVERTERS = {"SetDataSource": set_data_source, "DataAnnouncer": announcer, "Menu": menu, "DataRouter": data_router,
@@ -734,8 +748,8 @@ def convert(page: Page, applets: list[Applet], read_notes: list[str] | None = No
     if acds:
         design.todo.append(f"{len(acds)} ACDs: no music file is uploaded offline; visio-import uploads VCC's default "
                            "music and sets its duration")
-        design.todo.append(f"{len(acds)} ACDs keep VCC's default ringing tone: upload the one the live plans use (a "
-                           "180-second file; all but NL's)")
+        design.todo.append(f"{len(acds)} ACDs keep VCC's default ringing tone: no Ringing_<RoutingCountry>.wav in the "
+                           "media folder; upload the country's ringing tone in the portal")
     design.todo.append(f"reporting group of the plan: not in the design (the live BE, LU and NL plans use the plan's "
                        f"name, '{name}'; the CH plans 'CH Hotline Voice')")
     # The initial applet: the one no connector leads to.
@@ -748,7 +762,7 @@ def convert(page: Page, applets: list[Applet], read_notes: list[str] | None = No
     design.doc = {"format": export.FORMAT, "source": {"visio": page.name},
                   "plan": {"name": name, "initialApplet": initial}, "applets": out,
                   "requires": {"schedules": ctx.schedules, "groups": design.groups}}
-    _check_data_sources(design)
+    _check_data_sources(design, ctx.va_mappings)
     return design
 
 
@@ -785,9 +799,47 @@ def use_default_music(design: Design, data: bytes, file: str = "media/Easylife.w
     return seconds
 
 
-def _check_data_sources(design: Design) -> None:
-    """Data sources the plan reads that nothing in the design sets: named like one it sets is likely a typo."""
-    applets = design.doc["applets"]
+SILENCE = "Silence.wav"
+
+
+def use_media_folder(design: Design, media: "Path") -> list[tuple[str, "Path"]]:
+    """ACD audio from the design's media folder (user, 2026-12-01): an ACD without queue announcements (or
+    "music only") gets Silence.wav as its first announcement; every ACD gets Ringing_<RoutingCountry>.wav as
+    its ringing tone when the folder has it. Returns (plan file, source file) pairs to copy next to plan.json."""
+    acds = [a for a in design.doc["applets"] if a["type"] == "ACD"]
+    if not acds:
+        return []
+    country = design.properties.get("RoutingCountry", "")
+    ringing = media / f"Ringing_{country}.wav" if country else None
+    silence = media / SILENCE
+    files: list[tuple[str, Path]] = []
+    quiet = [a for a in acds if not any(a["settings"].get(k) for k in ACD_ANNOUNCEMENTS)]
+    if quiet and silence.is_file():
+        files.append((f"media/{SILENCE}", silence))
+        for a in quiet:
+            a["media"] = [m for m in a.get("media", []) if m["property"] != "Announcement1"] + [
+                {"property": "Announcement1", "file": f"media/{SILENCE}", "name": None}]
+        design.notes.append(f"{len(quiet)} ACDs without queue announcements get {SILENCE} as their first announcement")
+    elif quiet:
+        design.todo.append(f"{len(quiet)} ACDs have no queue announcements and {silence} is missing: VCC's default first "
+                           "announcement stays")
+    if ringing is not None and ringing.is_file():
+        files.append((f"media/{ringing.name}", ringing))
+        for a in acds:
+            a["media"] = [m for m in a.get("media", []) if m["property"] != "RingingAnnouncement"] + [
+                {"property": "RingingAnnouncement", "file": f"media/{ringing.name}", "name": None}]
+        design.todo = [t for t in design.todo if "keep VCC's default ringing tone" not in t]
+        design.notes.append(f"{len(acds)} ACDs get {ringing.name} as their ringing tone")
+    return files
+
+
+def _check_data_sources(design: Design, va_mappings: dict[str, tuple[list, list]] | None = None) -> None:
+    """Data sources the plan reads that nothing in the design sets: named like one it sets is likely a typo.
+    The VAs' mappings (to add in the portal) count: as the applets would be with them."""
+    applets = [a if a["name"] not in (va_mappings or {}) else
+               {**a, "settings": {**a["settings"], export.VA_TO: va_mappings[a["name"]][0],
+                                  export.VA_BACK: va_mappings[a["name"]][1]}}
+               for a in design.doc["applets"]]
     set_by_design = {n.lower() for a in applets for n in export.data_sources_created(a)}
     set_by_design |= {k.lower() for k in design.properties}
     set_by_design |= {k.lower() for n in design.numbers for k in n["properties"]}

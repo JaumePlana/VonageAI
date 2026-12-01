@@ -105,6 +105,9 @@ CB_GUID_APPLETS = ("DuplicateCallbackApplet", "FailureApplet")
 # (50 characters); the failure applet is a numeric ID + GUID, as in Menu.
 VIRTUAL_ASSISTANT = "VirtualAssistant"
 VA_KEY_PLACEHOLDER = "SET-IN-PORTAL"
+# A VA number must be "+<country code>..." or a data source, which VCC does not check exists (user,
+# 2026-11-27): a VA created from a design gets this placeholder, not a data source to look for.
+VA_NUMBER_PLACEHOLDER = "$(SET-IN-PORTAL VA Number)"
 VA_SETTINGS = {"VonageAiKeySet", "VirtualAgentId", "VonageAiAgentPhoneNumber", "VonageStudioRegion", "InteractionType",
                "VaiResultParameterName", "DataSourcesToVirtualAssistantParamsMapping",
                "VirtualAssistantParamsToDataSourcesMapping"}
@@ -536,8 +539,8 @@ def data_sources_used(applet: dict) -> set[str]:
     found = set()
     va_back = {str(m.get("Destination")) for m in s.get(VA_BACK) or [] if isinstance(m, dict)}
     for text in _strings(s):
-        if applet.get("type") == VIRTUAL_ASSISTANT and text in va_back:
-            continue  # set by the applet, not read (see data_sources_created)
+        if applet.get("type") == VIRTUAL_ASSISTANT and (text in va_back or text == VA_NUMBER_PLACEHOLDER):
+            continue  # set by the applet (see data_sources_created), or a placeholder
         found.update(PLACEHOLDER.findall(text))
     for rule in s.get("RoutingRules") or []:
         if rule.get("LeftHandDataSource"):

@@ -139,3 +139,21 @@ def test_an_unlabelled_connector_drawn_over_a_labelled_one_takes_its_label(tmp_p
     assert by["Queue Order"].next == [("", "Announcer Busy")]
     assert notes == ["the connector from 'Queue Offer' to 'Announcer Busy' has no label: it is drawn over one labelled "
                      "'Queue Length = 15', which it takes"]
+
+
+
+def test_an_unlabelled_connector_over_several_labels_takes_the_nearest_applets(tmp_path):
+    def link(i, src, dst, label):
+        return (f'<Shape ID="{i}"><Cell N="EndX" V="50.34"/><Cell N="EndY" V="4.36"/><Text>{label}</Text></Shape>',
+                f'<Connect FromSheet="{i}" FromCell="BeginX" ToSheet="{src}"/>'
+                f'<Connect FromSheet="{i}" FromCell="EndX" ToSheet="{dst}"/>')
+    c1, k1 = link(10, "1", "4", "Queue Length = 3")
+    c2, k2 = link(11, "2", "4", "Queue Length = 15")
+    c3, k3 = link(12, "3", "4", "")
+    path = vsdx(tmp_path / "d.vsdx", [
+        shape(1, "Queue Dispatching", 55, 8.8, "#000000"), shape(2, "Queue FollowUp", 51.7, 8.8, "#000000"),
+        shape(3, "Queue Offer", 48.6, 8.8, "#000000"), shape(4, "Announcer Busy", 50.3, 4, "#7030A0"),
+        c1, c2, c3], [k1, k2, k3])
+    applets, notes = visio.page_applets(visio.read_pages(path)[0])
+    assert {a.name: a for a in applets}["Queue Offer"].next == [("Queue Length = 15", "Announcer Busy")]
+    assert "the label of the nearest applet's, 'Queue FollowUp'" in notes[0]
