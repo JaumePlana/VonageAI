@@ -6,7 +6,7 @@ import pytest
 
 from vccflow import importer, visio, visio_plan
 from vccflow.config import Account
-from vccflow.plan_admin import PlanAdmin, PlanAdminError, merge_properties, numbers_to_map
+from vccflow.plan_admin import PlanAdmin, PlanAdminError, merge_properties, plan_mappings
 from vccflow.visio import Page, Shape
 
 COLOUR = {t: c for c, t in visio.VIESSMANN_COLOURS.items()}
@@ -396,18 +396,6 @@ def test_the_default_music_is_uploaded_to_every_acd_with_its_duration():
     assert not any("no music file is uploaded offline" in t for t in design.todo)
 
 
-def test_numbers_with_only_their_implicit_mapping_are_mapped_to_the_plan():
-    def mapping(name, plan, address, implicit=False):
-        return {"name": name, "interactionPlan": plan, "tags": ["Implicit"] if implicit else None,
-                "rules": {"toAddress": {"type": "List", "channelAddresses": [{"channelType": "Pstn", "address": address}]}}}
-    mappings = [mapping("Implicit mapping for 1", "ph1", "1", True), mapping("Implicit mapping for 2", "ph2", "2", True),
-                mapping("FR", "fr", "2"), mapping("Implicit mapping for 3", "ph3", "3", True), mapping("Other", "x", "3")]
-    take, notes = numbers_to_map(["1", "2", "3"], mappings, "fr")
-    assert take == ["1"]
-    assert notes == ["+2 is already mapped to the plan",
-                     "WARNING: +3 is mapped to another plan (Other): not mapped; change it in the portal"]
-
-
 def test_acds_get_silence_without_announcements_and_the_countrys_ringing_tone(tmp_path):
     (tmp_path / "Silence.wav").write_bytes(b"RIFF-silence")
     (tmp_path / "Ringing_FR.wav").write_bytes(b"RIFF-ringing")
@@ -453,3 +441,113 @@ def test_a_value_built_from_the_data_source_itself_is_expanded():
     design = d.design()
     assert not any("compares Team" in x for x in design.todo)
     assert design.numbers[0]["label"] == "FR Service Voice"
+
+
+def test_the_reporting_group_defaults_to_the_countrys_hotline_unless_the_page_gives_one():
+    d = Drawing()
+    d.add(HEADER, 100, 100, None, 6, 6)
+    d.applet("SetDataSource", "Set A", 0, 0, "Data Source | Value\nA | 1")
+    assert d.design().reporting_group == "FR Hotline Voice"
+    d.add("Reporting Group: FR Hotline", 200, 200, None, 3, 1)
+    assert d.design().reporting_group == "FR Hotline"
+
+
+def test_audio_files_are_resolved_from_the_data_sources_and_checked_in_the_library():
+    d = Drawing()
+    d.add(HEADER, 100, 100, None, 6, 6)
+    d.add("+33387291982 (FR SpareParts Voice)\nData Source | Value\nTeam | SpareParts", 50, 50, None, 3, 1)
+    d.add("+33387291983 (FR Dispatching Voice)\nData Source | Value\nTeam | Dispatching", 60, 50, None, 3, 1)
+    a = d.applet("SetDataSource", "Set Audio Path", 0, 0, "Data Source | Value\nzANN Path | $(RoutingCountry)/FR/")
+    b = d.applet("SetDataSource", "Set Audio Files", 10, 0, "Data Source | Value\n"
+                 "zANN Closed | $(zANN Path)AnnouncerClosedHolidays.wav\nzANN Busy | $(zANN Path)Announcer$(Team)Busy.wav\n"
+                 "Team | $(RoutingCountry) $(Team)")
+    d.link(a, b)
+    design = d.design()
+    assert visio_plan.audio_files(design) == {
+        "zANN Busy": [("FR/FR/AnnouncerDispatchingBusy.wav", "Team = Dispatching"),
+                      ("FR/FR/AnnouncerSparePartsBusy.wav", "Team = SpareParts")],
+        "zANN Closed": [("FR/FR/AnnouncerClosedHolidays.wav", "")]}
+    warnings = visio_plan.check_audio_library(design, {"FR/FR/announcerclosedholidays.wav", "FR/FR/AnnouncerSparePartsBusy.wav"})
+    assert warnings == ["data source 'zANN Busy' names audio file 'FR/FR/AnnouncerDispatchingBusy.wav' (Team = Dispatching), "
+                        "which is not in the Library Manager"]
+    assert warnings[0] in design.todo
+
+
+def test_a_mapping_is_patched_whole_as_the_page_does():
+    api = FakeApi()
+    own = {"id": "m1", "name": "FR Hotline Voice", "priority": 200, "description": "d", "interactionPlan": "fr",
+           "validFrom": "2026-12-01T10:00:00Z", "interactionProperties": None, "created": "x",
+           "rules": {"toAddress": {"type": "List", "channelAddresses": [{"channelType": "Pstn", "address": "2"}]}}}
+    to = {"type": "List", "channelAddresses": [{"channelType": "Pstn", "address": "2"}, {"channelType": "Pstn", "address": "1"}]}
+    admin(api).update_mapping(own, rules={"toAddress": to, "fromAddress": None})
+    method, path, body = api.calls[-1]
+    assert (method, path) == ("PATCH", "interaction-plan/mappings/m1")
+    assert body == {"name": "FR Hotline Voice", "priority": 200, "description": "d", "interactionPlan": "fr",
+                    "rules": {"toAddress": to, "fromAddress": None}, "validFrom": "2026-12-01T10:00:00Z",
+                    "interactionProperties": None}
+
+
+def _mapping(name, plan, addresses, implicit=False, source=None, mid=None):
+    return {"id": mid or name, "name": name, "interactionPlan": plan, "tags": ["Implicit"] if implicit else None,
+            "rules": {"toAddress": {"type": "List", "channelAddresses": [
+                {"channelType": "Pstn", "address": a} for a in addresses]},
+                "fromAddress": {"type": "List", "values": [source]} if source else None}}
+
+
+def _ops(actions):
+    return [(a["op"], a.get("name") or a["mapping"]["name"], a["addresses"]) for a in actions]
+
+
+def test_numbers_with_only_their_implicit_mapping_go_to_a_new_mapping():
+    mappings = [_mapping("Implicit mapping for 1", "ph1", ["1"], True), _mapping("Implicit mapping for 2", "ph2", ["2"], True)]
+    actions, notes = plan_mappings(["1", "2"], mappings, "fr", "FR Hotline Voice")
+    assert _ops(actions) == [("create", "FR Hotline Voice", ["1", "2"])] and notes == []
+
+
+def test_the_plans_mapping_gets_the_numbers_it_lacks():
+    mappings = [_mapping("FR Hotline Voice", "fr", ["2"]), _mapping("Implicit mapping for 1", "ph1", ["1"], True)]
+    actions, notes = plan_mappings(["1", "2"], mappings, "fr", "FR Hotline Voice")
+    assert _ops(actions) == [("add", "FR Hotline Voice", ["1"])]
+    assert notes == ["+2 is already mapped to the plan"]
+
+
+def test_a_mapping_named_after_the_plan_but_to_another_plan_is_not_repointed():
+    # User, 2026-12-01: another mapping is created (names are unique) and the numbers move to it.
+    mappings = [_mapping("FR Hotline Voice", "old", ["1", "2", "9"]), _mapping("FR Hotline Voice (2)", "x", ["8"])]
+    actions, notes = plan_mappings(["1", "2"], mappings, "fr", "FR Hotline Voice")
+    assert _ops(actions) == [("create", "FR Hotline Voice (3)", ["1", "2"]), ("remove", "FR Hotline Voice", ["1", "2"])]
+    assert "the new one is 'FR Hotline Voice (3)'" in notes[0]
+
+
+def test_a_mapping_whose_numbers_all_belong_to_the_plan_is_repointed_and_testing_mappings_are_left():
+    # User, 2026-12-01: all of "Old"'s numbers go to the plan, so "Old" is pointed at it (and takes the rest).
+    mappings = [_mapping("Old", "old", ["1"]), _mapping("testing-abc", "test", ["1"], source="+34600000000"),
+                _mapping("Other", "y", ["2", "7"])]
+    actions, notes = plan_mappings(["1", "2"], mappings, "fr", "FR Hotline Voice")
+    assert _ops(actions) == [("repoint", "Old", ["2"]), ("remove", "Other", ["2"])]
+    assert notes == ["testing mapping 'testing-abc' also has +1: left as it is"]
+
+
+def test_with_a_mapping_to_the_plan_a_whole_mapping_elsewhere_is_repointed_too():
+    mappings = [_mapping("FR Hotline Voice", "fr", ["1"]), _mapping("Old", "old", ["2", "3"])]
+    actions, _ = plan_mappings(["1", "2", "3"], mappings, "fr", "FR Hotline Voice")
+    assert _ops(actions) == [("repoint", "Old", [])]
+
+
+def test_the_repointed_mapping_named_after_the_plan_is_the_target():
+    mappings = [_mapping("A", "x", ["1"]), _mapping("FR Hotline Voice", "y", ["2"]), _mapping("Mixed", "z", ["3", "9"])]
+    actions, _ = plan_mappings(["1", "2", "3"], mappings, "fr", "FR Hotline Voice")
+    assert _ops(actions) == [("repoint", "A", []), ("repoint", "FR Hotline Voice", ["3"]), ("remove", "Mixed", ["3"])]
+
+
+def test_a_mappings_numbers_are_patched_keeping_its_other_channels():
+    api = FakeApi()
+    m = _mapping("Other", "y", ["2", "7"], mid="m9")
+    m["rules"]["toAddress"]["channelAddresses"].append({"channelType": "Api", "address": "POC"})
+    admin(api).set_mapping_numbers(m, ["7"])
+    method, path, body = api.calls[-1]
+    assert (method, path) == ("PATCH", "interaction-plan/mappings/m9")
+    assert body["rules"]["toAddress"]["channelAddresses"] == [{"channelType": "Api", "address": "POC"},
+                                                              {"channelType": "Pstn", "address": "7"}]
+    admin(api).delete_mapping(m)
+    assert api.calls[-1][:2] == ("DELETE", "interaction-plan/mappings/m9")

@@ -61,25 +61,72 @@ def merge_properties(current: list[dict] | None, wanted: dict[str, str]) -> tupl
     return out, changes
 
 
-def numbers_to_map(addresses: list[str], mappings: list[dict], plan_id: str) -> tuple[list[str], list[str]]:
-    """Which PSTN numbers a new mapping to the plan should take; and why the others are left.
+def plan_mappings(addresses: list[str], mappings: list[dict], plan_id: str,
+                  plan_name: str) -> tuple[list[dict], list[str]]:
+    """How to map the design's PSTN numbers to the plan (user, 2026-12-01). Returns (actions, notes).
 
-    A number already mapped to the plan is left. One with only its implicit mapping (tags "Implicit", priority
-    100: every number has one, to the placeholder plan named after it) is taken: the new mapping, priority
-    200 as the page gives, comes first. One with another explicit mapping is left with a warning: two
-    mappings of the same priority would compete."""
-    take, notes = [], []
-    for address in addresses:
-        mine = [m for m in mappings if address in _addresses(m)]
-        explicit = [m for m in mine if "Implicit" not in (m.get("tags") or [])]
-        if any(m.get("interactionPlan") == plan_id for m in mine):
-            notes.append(f"+{address} is already mapped to the plan")
-        elif explicit:
-            others = ", ".join(m.get("name", "?") for m in explicit)
-            notes.append(f"WARNING: +{address} is mapped to another plan ({others}): not mapped; change it in the portal")
+    A mapping to another plan whose destinations are ALL numbers the design sends to this plan is pointed at
+    this plan (user, 2026-12-01). The target is a mapping that already goes to the plan (the one named after
+    the plan first), else such a repointed mapping (the one named after the plan first); without either, a new
+    mapping is created, named after the plan, or "<name> (2)", "(3)"... when that name is taken: mapping names
+    are unique. A mapping with other destinations keeps its plan. Each number not yet mapped to the plan is
+    added to the target and taken out of the explicit mappings that send it to another plan; one of those left
+    without numbers is deleted (a mapping needs at least one destination). Implicit mappings (tags "Implicit",
+    priority 100, one per number) are left: the target, priority 200, comes first. Testing mappings (with an
+    interaction source, fromAddress) are left, with a note.
+
+    Actions, in the order to apply them (the target first, so no number is ever left unmapped):
+    {"op": "create", "name", "addresses"}, {"op": "add", "mapping", "addresses"},
+    {"op": "repoint", "mapping", "addresses" (to add)}, {"op": "remove", "mapping", "addresses"},
+    {"op": "delete", "mapping", "addresses"}."""
+    def explicit(m: dict) -> bool:
+        return "Implicit" not in (m.get("tags") or [])
+
+    def testing(m: dict) -> bool:
+        return bool((m.get("rules") or {}).get("fromAddress"))
+
+    to_plan = [m for m in mappings if m.get("interactionPlan") == plan_id and explicit(m) and not testing(m)]
+    target = next((m for m in to_plan if m.get("name") == plan_name), to_plan[0] if to_plan else None)
+    notes: list[str] = []
+    wanted = []
+    for a in addresses:
+        if any(a in _addresses(m) for m in to_plan):
+            notes.append(f"+{a} is already mapped to the plan")
         else:
-            take.append(address)
-    return take, notes
+            wanted.append(a)
+    for m in mappings:
+        if testing(m) and m.get("interactionPlan") != plan_id and set(addresses) & set(_addresses(m)):
+            notes.append(f"testing mapping '{m.get('name')}' also has "
+                         f"{', '.join('+' + a for a in addresses if a in _addresses(m))}: left as it is")
+    others = [m for m in mappings
+              if m.get("interactionPlan") != plan_id and explicit(m) and not testing(m) and set(wanted) & set(_addresses(m))]
+    whole = [m for m in others if set(_addresses(m)) <= set(wanted)]
+    covered = {a for m in whole for a in _addresses(m)}
+    rest = [a for a in wanted if a not in covered]
+    actions: list[dict] = []
+    if whole and target is None:
+        target = next((m for m in whole if m.get("name") == plan_name), whole[0])
+    for m in whole:
+        actions.append({"op": "repoint", "mapping": m, "addresses": rest if m is target else []})
+    if rest and target is not None and target not in whole:
+        actions.append({"op": "add", "mapping": target, "addresses": rest})
+    elif rest and target is None:
+        names = {m.get("name") for m in mappings}
+        name, n = plan_name, 2
+        while name in names:
+            name, n = f"{plan_name} ({n})", n + 1
+        if name != plan_name:
+            notes.append(f"a mapping named '{plan_name}' already exists (to another plan): the new one is '{name}'")
+        actions.append({"op": "create", "name": name, "addresses": rest})
+    for m in others:
+        if any(m is w for w in whole):
+            continue
+        moved = [a for a in wanted if a in _addresses(m)]
+        if not moved:
+            continue
+        left = [a for a in _addresses(m) if a not in moved]
+        actions.append({"op": "remove" if left else "delete", "mapping": m, "addresses": moved})
+    return actions, notes
 
 
 def _addresses(mapping: dict) -> list[str]:
@@ -141,6 +188,32 @@ class PlanAdmin(ScopedApi):
 
     def list_mappings(self) -> list[dict]:
         return self._call("GET", f"{self.base}/{MAPPINGS}", PLAN_READ).json()
+
+    def update_mapping(self, mapping: dict, **changes) -> dict:
+        """PATCH a mapping as the page does (0052): its whole object, with the changes."""
+        self._require_writes()
+        fields = ("name", "priority", "description", "interactionPlan", "rules", "validFrom", "interactionProperties")
+        unknown = set(changes) - set(fields)
+        if unknown:
+            raise PlanAdminError(f"Mapping fields {', '.join(sorted(unknown))} have not been recorded")
+        body = {k: mapping.get(k) for k in fields}
+        body["rules"] = {"toAddress": (mapping.get("rules") or {}).get("toAddress"),
+                         "fromAddress": (mapping.get("rules") or {}).get("fromAddress")}
+        body.update(changes)
+        return self._call("PATCH", f"{self.base}/{MAPPINGS}/{mapping['id']}", PLAN_WRITE, json=body).json()
+
+    def delete_mapping(self, mapping: dict) -> None:
+        """DELETE a mapping, as the page does (interactionPlanManager.har)."""
+        self._require_writes()
+        self._call("DELETE", f"{self.base}/{MAPPINGS}/{mapping['id']}", PLAN_WRITE)
+
+    def set_mapping_numbers(self, mapping: dict, addresses: list[str]) -> dict:
+        """PATCH a mapping with these PSTN numbers as its destinations (its other channels kept)."""
+        to = dict((mapping.get("rules") or {}).get("toAddress") or {"type": "List"})
+        others = [c for c in to.get("channelAddresses") or [] if c.get("channelType") != "Pstn"]
+        to["channelAddresses"] = others + [{"channelType": "Pstn", "address": a} for a in addresses]
+        return self.update_mapping(mapping, rules={"toAddress": to,
+                                                   "fromAddress": (mapping.get("rules") or {}).get("fromAddress")})
 
     def create_mapping(self, name: str, plan_id: str, addresses: list[tuple[str, str]],
                        properties: dict[str, str] | None = None, description: str | None = None,

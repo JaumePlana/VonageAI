@@ -92,6 +92,7 @@ class Design:
     numbers: list[dict] = field(default_factory=list)  # [{"address", "label", "account", "properties"}]
     todo: list[str] = field(default_factory=list)  # what the design does not give: to set in the portal
     notes: list[str] = field(default_factory=list)  # how the design was read where it is not explicit
+    reporting_group: str | None = None  # the plan's; see reporting_group()
 
 
 def _lines(text: str) -> list[str]:
@@ -145,6 +146,8 @@ def read_header(boxes: list[Shape], page_name: str) -> tuple[str, dict[str, str]
         key, value = _clean(re.sub(r"\(.*?\)", "", m.group(1))), _clean(m.group(2))
         if key.lower() == "interaction plan":
             name = value
+        elif key.lower() == "reporting group":
+            continue  # read by reporting_group()
         elif key.lower().startswith("outbound clid"):
             todo.append(f"outbound CLID numbers: {value}")
         elif re.search(r"\(for [^)]*\)", value):
@@ -153,6 +156,85 @@ def read_header(boxes: list[Shape], page_name: str) -> tuple[str, dict[str, str]
         else:
             props[key] = value
     return name, props, todo, notes
+
+
+def reporting_group(page: Page, design: Design) -> str | None:
+    """The plan's reporting group: a line "Reporting Group: X" (or "= X") anywhere on the page; else, by default,
+    "<RoutingCountry> Hotline Voice" (user, 2026-12-01; as the live BE, LU and NL plans)."""
+    for s in page.shapes.values():
+        for line in _lines(s.text):
+            m = re.match(r"^Reporting Group\s*[:=|]\s*(.+)$", line, re.I)
+            if m:
+                design.notes.append(f"reporting group of the plan: '{_clean(m.group(1))}', from the design")
+                return _clean(m.group(1))
+    country = design.properties.get("RoutingCountry")
+    if not country:
+        design.todo.append("reporting group of the plan: not in the design, and no RoutingCountry to name it after")
+        return None
+    design.notes.append(f"reporting group of the plan: '{country} Hotline Voice', the default (none in the design)")
+    return f"{country} Hotline Voice"
+
+
+def audio_files(design: Design) -> dict[str, list[tuple[str, str]]]:
+    """The audio files the plan announces from: data source -> [(file path in the Library Manager, how)].
+
+    A Set Data Source value ending in ".wav" is a file path ("$(zANN Path)AnnouncerHolidays.wav"); its
+    $(...) are filled in with the values the design sets those data sources to (the plan's and the numbers'
+    included; a data source with several values gives one path each, "how" naming the value). Values that
+    are themselves built from data sources ("$(RoutingCountry)/FR/") are filled in first."""
+    values: dict[str, set[str]] = {}
+    for a in design.doc["applets"]:
+        if a["type"] == "SetDataSource":
+            for d in a["settings"].get("DataSources") or []:
+                values.setdefault(d["Key"], set()).add(d["Value"])
+    for k, v in design.properties.items():
+        values.setdefault(k, set()).add(v)
+    for n in design.numbers:
+        for k, v in n["properties"].items():
+            values.setdefault(k, set()).add(v)
+
+    def expand(text: str, depth: int = 0) -> list[tuple[str, str]]:
+        m = re.search(r"\$\(([^()]+)\)", text)
+        if not m or depth > 5:
+            return [(text, "")]
+        name = m.group(1)
+        # A value built from the data source itself ("$(RoutingCountry) $(Team)" for Team) is left out.
+        options = sorted(v for v in values.get(name, ()) if f"$({name})" not in v)
+        if not options:
+            return [(text, "")]
+        out = []
+        for v in options:
+            for result, how in expand(text.replace(m.group(0), v, 1), depth + 1):
+                plain = "$(" not in v
+                tag = f"{name} = {v}" if plain and len(options) > 1 else ""
+                out.append((result, ", ".join(x for x in (tag, how) if x)))
+        return out
+
+    files: dict[str, list[tuple[str, str]]] = {}
+    for key, vs in sorted(values.items()):
+        for v in sorted(vs):
+            if v.lower().endswith(".wav"):
+                files.setdefault(key, []).extend(expand(v))
+    return files
+
+
+def check_audio_library(design: Design, library: set[str]) -> list[str]:
+    """Warn about each audio file the plan announces from (audio_files) that the account's Library Manager
+    lacks (paths compared without letter case). Returns the warnings, also added to design.todo."""
+    have = {p.lower() for p in library}
+    warnings = []
+    for key, paths in audio_files(design).items():
+        for path, how in paths:
+            if "$(" in path:
+                warnings.append(f"data source '{key}' names audio file '{path}', which cannot be checked: a data source "
+                                "in it has no value in the design")
+            elif path.lower() not in have:
+                warnings.append(f"data source '{key}' names audio file '{path}'" + (f" ({how})" if how else "")
+                                + ", which is not in the Library Manager")
+    design.todo.extend(warnings)
+    n = sum(len(p) for p in audio_files(design).values())
+    design.notes.append(f"Library Manager: {n - len(warnings)} of {n} audio files the plan names are there")
+    return warnings
 
 
 def read_numbers(boxes: list[Shape]) -> list[dict]:
@@ -750,8 +832,7 @@ def convert(page: Page, applets: list[Applet], read_notes: list[str] | None = No
                            "music and sets its duration")
         design.todo.append(f"{len(acds)} ACDs keep VCC's default ringing tone: no Ringing_<RoutingCountry>.wav in the "
                            "media folder; upload the country's ringing tone in the portal")
-    design.todo.append(f"reporting group of the plan: not in the design (the live BE, LU and NL plans use the plan's "
-                       f"name, '{name}'; the CH plans 'CH Hotline Voice')")
+    design.reporting_group = reporting_group(page, design)
     # The initial applet: the one no connector leads to.
     targets = {t for e in out for t in e["next"].values()}
     starts = [e["name"] for e in out if e["name"] not in targets]

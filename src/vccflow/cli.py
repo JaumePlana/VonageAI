@@ -400,6 +400,17 @@ def _write_design(design: "visio_plan.Design", out: Path) -> None:
     (out / "design.json").write_text(json.dumps(rest, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+def _check_library(design: "visio_plan.Design", account) -> None:
+    """Warn about the audio files the plan names that the account's Library Manager lacks."""
+    from vccflow.audio_library import AudioLibraryClient, AudioLibraryError
+    try:
+        files = AudioLibraryClient(account).paths()
+    except AudioLibraryError as e:
+        design.todo.append(f"the Library Manager cannot be read ({e}): the audio files are not checked")
+        return
+    visio_plan.check_audio_library(design, files)
+
+
 def _copy_media(design: "visio_plan.Design", media: Path, out: Path) -> None:
     """The ACD audio of the media folder (visio_plan.use_media_folder), copied next to plan.json."""
     for target, source in visio_plan.use_media_folder(design, media):
@@ -416,6 +427,7 @@ def _print_design(design: "visio_plan.Design") -> None:
           + ", ".join(f"{n} {k}" for k, n in sorted(types.items())) + ")")
     print(f"  initial applet: {design.doc['plan'].get('initialApplet')}")
     print("  plan data sources: " + (", ".join(f"{k} = {v}" for k, v in design.properties.items()) or "none"))
+    print(f"  reporting group: {design.reporting_group}")
     print("  skills: " + (", ".join(design.skills) or "none listed"))
     print("  groups: " + ", ".join(f"{g['groupName']} ({g['groupDisplayId']})" for g in design.groups))
     print("  schedules: " + ", ".join(s["name"] for s in design.doc["requires"]["schedules"]))
@@ -469,6 +481,7 @@ def cmd_visio_import(args: argparse.Namespace) -> None:
         (out / "media" / "Easylife.wav").write_bytes(music)
         visio_plan.use_default_music(design, music)
     _copy_media(design, Path(args.media), out)
+    _check_library(design, account)
     _write_design(design, out)
     _print_design(design)
     print()
@@ -489,17 +502,23 @@ def cmd_visio_import(args: argparse.Namespace) -> None:
             print(f"Interaction Plan '{design.plan_name}' does not exist in '{account.name}': it would be created "
                   f"({what})")
         else:
-            plan = admin.create_plan(design.plan_name, design.properties)
-            created.append(f"Interaction Plan '{design.plan_name}' ({what})")
-            print(f"NEW INTERACTION PLAN: '{design.plan_name}' is created in '{account.name}' ({what})")
+            plan = admin.create_plan(design.plan_name, design.properties, reporting_group=design.reporting_group)
+            created.append(f"Interaction Plan '{design.plan_name}' ({what}; reporting group {design.reporting_group!r})")
+            print(f"NEW INTERACTION PLAN: '{design.plan_name}' is created in '{account.name}' ({what}; reporting group "
+                  f"{design.reporting_group!r})")
     else:
         props, changes = merge_properties(plan.get("interactionProperties"), design.properties)
-        if changes and not dry:
-            plan = admin.update_plan(plan, interactionProperties=props)
+        changes = [f"data source {c}" for c in changes]
+        update = {"interactionProperties": props} if changes else {}
+        if design.reporting_group and plan.get("reportingGroup") != design.reporting_group:
+            changes.append(f"reporting group changed from {plan.get('reportingGroup')!r} to {design.reporting_group!r}")
+            update["reportingGroup"] = design.reporting_group
+        if update and not dry:
+            plan = admin.update_plan(plan, **update)
         for c in changes:
-            print(f"Plan data source {c}" + (" (dry run: not saved)" if dry else ""))
+            print(f"Plan '{design.plan_name}': {c}" + (" (dry run: not saved)" if dry else ""))
         if not changes:
-            print(f"Interaction Plan '{design.plan_name}' exists with the design's data sources")
+            print(f"Interaction Plan '{design.plan_name}' exists with the design's data sources and reporting group")
     # 2. The skills the design lists (dynamic skills name them through data sources: import-plan cannot
     # see them).
     if design.skills:
@@ -561,8 +580,8 @@ def _visio_numbers(admin, design: "visio_plan.Design", plan: dict | None, accoun
     """The design's phone numbers: they must be PSTN destinations of the account. Their data sources are set
     on the destination where the plan does not already set the same value (user, 2026-11-30). Unless
     map_numbers is off (--skip-mapping), one mapping named after the plan takes the numbers (by default, user
-    2026-11-30; see plan_admin.numbers_to_map)."""
-    from vccflow.plan_admin import merge_properties, numbers_to_map
+    2026-11-30; see plan_admin.plan_mappings)."""
+    from vccflow.plan_admin import merge_properties, plan_mappings
 
     if not design.numbers:
         return
@@ -599,21 +618,52 @@ def _visio_numbers(admin, design: "visio_plan.Design", plan: dict | None, accoun
     if plan is None:
         print(f"Mapping: numbers {', '.join('+' + a for a in there)} would be mapped to '{design.plan_name}'")
         return
-    take, notes = numbers_to_map(there, admin.list_mappings(), plan["id"])
+    mappings = admin.list_mappings()
+    actions, notes = plan_mappings(there, mappings, plan["id"], design.plan_name)
     for note in notes:
-        if note.startswith("WARNING: "):
-            design.todo.append(note[len("WARNING: "):])
+        print(f"Mapping: {note}")
+    if not actions:
+        print(f"Mapping: the design's numbers go to '{design.plan_name}'")
+    verb = "would be" if dry else "is"
+    for act in actions:
+        numbers = ", ".join("+" + a for a in act["addresses"])
+        m = act.get("mapping")
+        if act["op"] == "create":
+            if not dry:
+                admin.create_mapping(act["name"], plan["id"], [("Pstn", a) for a in act["addresses"]],
+                                     description=f"From the Visio design, page '{design.page}'")
+            print(f"NEW MAPPING: '{act['name']}' {verb} created in '{account.name}': {numbers} -> '{design.plan_name}'")
+        elif act["op"] == "add":
+            if not dry:
+                admin.set_mapping_numbers(m, _mapping_numbers(m) + act["addresses"])
+            print(f"Mapping '{m['name']}' (to '{design.plan_name}'): {numbers} {'would be' if dry else 'are'} added")
+        elif act["op"] == "repoint":
+            changes = {"interactionPlan": plan["id"]}
+            if act["addresses"]:
+                to = dict((m.get("rules") or {}).get("toAddress") or {"type": "List"})
+                to["channelAddresses"] = list(to.get("channelAddresses") or []) + [
+                    {"channelType": "Pstn", "address": a} for a in act["addresses"]]
+                changes["rules"] = {"toAddress": to, "fromAddress": (m.get("rules") or {}).get("fromAddress")}
+            if not dry:
+                admin.update_mapping(m, **changes)
+            all_numbers = ", ".join("+" + a for a in _mapping_numbers(m))
+            print(f"Mapping '{m['name']}' {verb} pointed at '{design.plan_name}': all its numbers ({all_numbers}) belong "
+                  "to it" + (f"; {numbers} {'would be' if dry else 'are'} added" if act["addresses"] else ""))
+        elif act["op"] == "remove":
+            if not dry:
+                admin.set_mapping_numbers(m, [a for a in _mapping_numbers(m) if a not in act["addresses"]])
+            print(f"Mapping '{m['name']}' (to another plan): {numbers} {'would be' if dry else 'are'} taken out, "
+                  f"now mapped to '{design.plan_name}'")
         else:
-            print(f"Mapping: {note}")
-    if not take:
-        return
-    numbers = ", ".join("+" + a for a in take)
-    if dry:
-        print(f"Mapping '{design.plan_name}' would be created: {numbers} -> '{design.plan_name}'")
-        return
-    admin.create_mapping(design.plan_name, plan["id"], [("Pstn", a) for a in take],
-                         description=f"From the Visio design, page '{design.page}'")
-    print(f"NEW MAPPING: '{design.plan_name}' is created in '{account.name}': {numbers} -> '{design.plan_name}'")
+            if not dry:
+                admin.delete_mapping(m)
+            print(f"Mapping '{m['name']}' (to another plan) {verb} deleted: its only numbers, {numbers}, are now "
+                  f"mapped to '{design.plan_name}'")
+
+
+def _mapping_numbers(mapping: dict) -> list[str]:
+    to = (mapping.get("rules") or {}).get("toAddress") or {}
+    return [c.get("address") for c in to.get("channelAddresses") or [] if c.get("channelType") == "Pstn"]
 
 
 def cmd_har(args: argparse.Namespace) -> None:
