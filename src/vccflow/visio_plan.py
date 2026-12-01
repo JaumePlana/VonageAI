@@ -82,8 +82,11 @@ QUEUE_LEGEND = re.compile(r"Queue Announcements(?:\s*\((First|Second|Third|Subse
 LEGEND_SLOTS = ("first", "second", "third", "subsequent")
 TIME_RANGE = re.compile(r"(\d{1,2})[:.](\d{2})\s*-\s*(\d{1,2})[:.](\d{2})")
 DAY_SPEC = re.compile(r"^([A-Za-z]{2})[a-z]*\.?(?:\s*-\s*([A-Za-z]{2})[a-z]*\.?)?\s*\.?:\s*(.*)$")
-HOLIDAY_HEADER = re.compile(r"^Bank Holidays\s+(\d{4})$", re.I)
-HOLIDAY_DAY = re.compile(r"^(\d{1,2})[ .](?:([A-Za-z]{3})[a-z]*|(\d{1,2})\.?)\s*(?:\(([^)]*)\))?\s*:?\s*(.*)$")
+HOLIDAY_HEADER = re.compile(r"^(?:Bank )?Holidays(?:\s+(\d{4}))?\s*:?$", re.I)
+# "25 Dec 2026: Christmas Day", "1 Jan 2027: New Year (yearly)", "25 Dec (Fri): Christmas Day" (the header's
+# year), "24.12 (12:00 - 0:00)".
+HOLIDAY_DAY = re.compile(r"^(\d{1,2})[ .](?:([A-Za-z]{3})[a-z]*\.?|(\d{1,2})\.?)(?:\s*(\d{4}))?\s*(?:\(([^)]*)\))?"
+                         r"\s*:?\s*(.*)$")
 
 
 @dataclass
@@ -354,10 +357,21 @@ def _announcement(ctx: _Context, a: Applet) -> tuple[str | None, str | None]:
     return kind, source
 
 
+def _tts(a: Applet) -> dict | None:
+    """"Announcement Type: TTS" with "Text: ..." and "Voice: ...": a text to speech announcement."""
+    f = _fields(_lines("\n".join(a.details)))
+    if f.get("announcement type", "").lower() not in ("tts", "text to speech", "text"):
+        return None
+    return {"AnnouncementType": "Text", "Text": f.get("text", ""), "Voice": f.get("voice") or None}
+
+
 def announcer(ctx: _Context, a: Applet) -> tuple[dict, dict]:
     kind, source = _announcement(ctx, a)
     settings = copy.deepcopy(ANNOUNCER_DEFAULTS)
-    if (kind or "").lower() == "dynamic" and source:
+    tts = _tts(a)
+    if tts:
+        settings.update(tts, BargeIn=True)
+    elif (kind or "").lower() == "dynamic" and source:
         settings["DataSource"] = source
     else:
         settings["AnnouncementType"] = "InternalFile"
@@ -376,7 +390,10 @@ def announcer(ctx: _Context, a: Applet) -> tuple[dict, dict]:
 def menu(ctx: _Context, a: Applet) -> tuple[dict, dict]:
     kind, source = _announcement(ctx, a)
     settings = copy.deepcopy(MENU_DEFAULTS)
-    if (kind or "").lower() == "dynamic" and source:
+    tts = _tts(a)
+    if tts:
+        settings.update(tts)
+    elif (kind or "").lower() == "dynamic" and source:
         settings["AnnouncementDataSource"] = source
     else:
         settings["AnnouncementType"] = "InternalFile"
@@ -455,7 +472,47 @@ def _sds_values(ctx: _Context) -> dict[str, set[str]]:
     return values
 
 
+DATA_TYPES = {"text": 0, "number": 1, "decimal": 2, "true/false": 3, "date": 4}
+
+
+def _numbered_rules(ctx: _Context, a: Applet) -> tuple[dict, dict] | None:
+    """A box "Rules:" with one rule per line, "1. <data source> | <operator> | <value> | <type>" (type: text,
+    number, decimal, true/false, date; "<none>" for no value), and connectors labelled by rule number and
+    "Default": for routers whose rules are not one data source compared to values."""
+    lines = _lines("\n".join(a.details))
+    if not lines or lines[0].lower() != "rules:":
+        return None
+    rules = []
+    for line in lines[1:]:
+        m = re.match(r"^(\d+)\.\s*(.*)$", line)
+        parts = [p.strip() for p in m.group(2).split(" | ")] if m else []
+        if len(parts) != 4 or parts[3].lower() not in DATA_TYPES:
+            ctx.todo(a, f"rule line '{line}' is not \"N. data source | operator | value | type\": ignored")
+            continue
+        source, operator, value, kind = parts
+        data_type = DATA_TYPES[kind.lower()]
+        value = None if value == "<none>" else "" if value == "<empty>" else value
+        if data_type == 3:
+            rules.append({"LeftHandDataSource": source, "RightHandFixedValue": None, "RightHandFixedBooleanValue": value,
+                          "DataType": 3, "OperatorType": operator})
+        else:
+            rules.append({"LeftHandDataSource": source, "RightHandFixedValue": value, "RightHandFixedBooleanValue": None,
+                          "DataType": data_type, "OperatorType": operator})
+    nxt = {}
+    for label, target in a.next:
+        if label.strip().lower() == "default":
+            nxt["DefaultApplet"] = target
+        elif label.strip().isdigit() and 1 <= int(label) <= len(rules):
+            nxt[f"RoutingRules.{int(label) - 1}"] = target
+        else:
+            ctx.todo(a, f"connector '{label}' to '{target}' is not a rule number or Default: not set")
+    return {"RoutingRules": rules}, nxt
+
+
 def data_router(ctx: _Context, a: Applet) -> tuple[dict, dict]:
+    numbered = _numbered_rules(ctx, a)
+    if numbered is not None:
+        return numbered
     text = "\n".join(a.details)
     m = re.search(r"Data Source:\s*(.+?)\s*(equals|contains|starts with|ends with)\s*:", text.replace("\n", " "), re.I)
     labels = [(l.strip(), t) for l, t in a.next]
@@ -528,28 +585,32 @@ def opening_times(text: str) -> dict[int, list[tuple[str, str, str | None]]]:
 
 
 def holidays(texts: list[str]) -> tuple[list[tuple[str, str, tuple[str, str]]], list[str]]:
-    """(date YYYY-MM-DD, name, period) from boxes "Bank Holidays 2026 / 25 Dec (Fri): Christmas Day" or
+    """(date, name, period) from boxes "Holidays / 25 Dec 2026: Christmas Day / 1 Jan 2027: New Year (yearly)"
+    (user, 2026-12-01; a yearly day's date is "MM-DD"), or "Bank Holidays 2026 / 25 Dec (Fri): Christmas Day" /
     "24.12 (12:00 - 0:00)"; and the lines not understood."""
     days, odd = [], []
     for text in texts:
-        year = None
+        year, inside = None, False
         for line in _lines(text):  # a box may hold several years, each under its header
             head = HOLIDAY_HEADER.match(line)
             if head:
-                year = int(head.group(1))
+                year, inside = (int(head.group(1)) if head.group(1) else None), True
                 continue
-            if year is None:
+            if not inside:
                 continue
             m = HOLIDAY_DAY.match(line)
             month = (MONTHS.get(m.group(2).lower()) if m.group(2) else int(m.group(3))) if m else None
-            if not m or not month:
+            line_year = int(m.group(4)) if m and m.group(4) else year
+            if not m or not month or line_year is None:
                 odd.append(line)
                 continue
-            span, name = m.group(4) or "", m.group(5).strip()
+            span, name = m.group(5) or "", m.group(6).strip()
+            yearly = bool(re.search(r"\(yearly\)\s*$", name, re.I))
+            name = re.sub(r"\s*\(yearly\)\s*$", "", name, flags=re.I)
             t = TIME_RANGE.search(span)
             period = _period(*t.groups()) if t else ALL_DAY
-            when = date(year, month, int(m.group(1))).isoformat()
-            days.append((when, name or f"Bank Holiday {when}", period))
+            when = date(line_year, month, int(m.group(1))).isoformat()
+            days.append((when[5:] if yearly else when, name or f"Holiday {when}", period))
     return days, odd
 
 
@@ -561,16 +622,21 @@ def schedule_router(ctx: _Context, a: Applet) -> tuple[dict, dict]:
     if not named:
         ctx.note(a, f"no box names its schedule: '{name}', after the shape")
     nxt, statuses = {}, []
+    default = None
     for label, target in a.next:
         if label.lower() in ("failure", "fail"):
             nxt["FailureApplet"] = target
+        elif label.lower() == "default":
+            default = target
         elif label:
             nxt[f"ScheduleMappings.{label}"] = target
             statuses.append(label)
         else:
             ctx.todo(a, f"connector to '{target}' names no service status: not set")
     open_status = next((s for s in statuses if s.lower() == "open"), statuses[0] if statuses else None)
-    if open_status:
+    if default:
+        nxt["DefaultApplet"] = default
+    elif open_status:
         nxt["DefaultApplet"] = nxt[f"ScheduleMappings.{open_status}"]
         ctx.note(a, f"default applet: '{nxt['DefaultApplet']}', the {open_status} applet, as the live plans have")
     if "FailureApplet" not in nxt and open_status:
@@ -616,11 +682,11 @@ def schedule_router(ctx: _Context, a: Applet) -> tuple[dict, dict]:
         for line in odd:
             ctx.todo(a, f"schedule '{name}': holiday line '{line}' not understood")
         for when, title, period in days:
-            label = f"{title} {when[:4]}"
+            label = title if len(when) == 5 else f"{title} {when[:4]}"  # a yearly day: its name only
             body["dayDefinitions"][label] = {"periods": [{"start": period[0], "end": period[1], "target": holiday}]}
             body["customDays"].append({"name": label, "date": when, "dayDefinition": label, "enabled": True})
         if days:
-            ctx.note(a, f"schedule '{name}': {len(days)} bank holidays from the design's \"Bank Holidays\" boxes, "
+            ctx.note(a, f"schedule '{name}': {len(days)} holidays from the design's \"Holidays\" boxes, "
                         f"service status {holiday}: {', '.join(f'{t} ({w})' for w, t, _ in days)}")
         else:
             ctx.todo(a, f"schedule '{name}': status {holiday} has no days in the design")
@@ -629,9 +695,25 @@ def schedule_router(ctx: _Context, a: Applet) -> tuple[dict, dict]:
 
 
 def dial_in_config(ctx: _Context, a: Applet) -> tuple[dict, dict]:
+    """Connectors Normal (0), Emergency (1), "Configuration 2".."Configuration 9"; an optional box
+    "Selected: N" with "N: <text>" per configuration (else 0, "Normal Routing", "Emergency announcement")."""
+    settings = {"SelectedConfiguration": 0, "AltText.0": "Normal Routing", "AltText.1": "Emergency announcement"}
+    if any(re.match(r"^Selected:", line, re.I) for line in _lines("\n".join(a.details))):
+        settings = {"SelectedConfiguration": 0}  # the box gives the texts there are
+    for line in _lines("\n".join(a.details)):
+        sel = re.match(r"^Selected:\s*(\d)$", line, re.I)
+        text = re.match(r"^(\d):\s*(.*)$", line)
+        if sel:
+            settings["SelectedConfiguration"] = int(sel.group(1))
+        elif text:
+            settings[f"AltText.{text.group(1)}"] = text.group(2).strip()
     nxt = {}
     for label, target in a.next:
         low = label.strip().lower()
+        config = re.fullmatch(r"(?:configuration\s*)?([2-9])", low)
+        if config:
+            nxt[f"NextApplet.{config.group(1)}"] = target
+            continue
         if low in ("normal", "0"):
             i = 0
         elif low in ("emergency", "1"):
@@ -644,15 +726,21 @@ def dial_in_config(ctx: _Context, a: Applet) -> tuple[dict, dict]:
             ctx.todo(a, f"connector '{label}' to '{target}' is neither Normal nor Emergency: not set")
             continue
         nxt[f"NextApplet.{i}"] = target
-    return {"SelectedConfiguration": 0, "AltText.0": "Normal Routing", "AltText.1": "Emergency announcement"}, nxt
+    return settings, nxt
 
 
 def route(ctx: _Context, a: Applet) -> tuple[dict, dict]:
     # The CORE plan: a box "Interaction Plan: <plan>" next to the route (as in the CH designs, and as
     # plan-to-visio draws it, the applet's name being another), else the shape's text.
+    by_source = next((m.group(1).strip() for d in a.details
+                      if (m := re.match(r"^Route To Data Source\s*:\s*(.+)$", d.replace("\n", " "), re.I))), None)
+    if by_source:  # "Route To Data Source: $(name)": the plan the data source names at run time
+        return ({"RouteType": "Data source", "TargetPlan": "", "TargetApplet": "", "DataSourceName": by_source,
+                 "TransferIvrData": False, "TransferDdi": False, "TransferAgentId": False},
+                {"FailureApplet": a.next[0][1]} if a.next else {})
     named = next((m.group(1).strip() for d in a.details
                   if (m := re.match(r"^Interaction Plan\s*[:=]?\s*(.+)$", d.replace("\n", " "), re.I))), None)
-    plan = named or re.sub(r"\s+", " ", a.shape.text).strip()
+    plan = "" if named == "<none>" else named or re.sub(r"\s+", " ", a.shape.text).strip()
     if not a.core_target:
         ctx.todo(a, f"no yellow shape names the applet to jump to in '{plan}'")
     if not a.next:  # on purpose (user, 2026-11-30): the call ends in the CORE plan
@@ -664,41 +752,74 @@ def route(ctx: _Context, a: Applet) -> tuple[dict, dict]:
 
 def skill_tagger(ctx: _Context, a: Applet) -> tuple[dict, dict]:
     static, dynamic = [], []
+    extra = {"AgentIdDataSource": "", "LoggedInTimeoutDataSource": "", "LoggedOutTimeoutDataSource": ""}
+    clear = True
     for line in _lines("\n".join(a.details)):
-        m = re.match(r"^(Dynamic|Static)\s+(.+?)\s+as\s+(optional|mandatory)$", line, re.I)
+        m = re.match(r"^(Dynamic|Static)\s+(.+?)\s+as\s+(optional|mandatory)(?:\s+for\s+(.+))?$", line, re.I)
+        f = _fields([line])
         if m:
             entry = {"Name": m.group(2), "Necessity": 2 if m.group(3).lower() == "mandatory" else 1,
                      "RequiredDays": 0, "RequiredHours": 0, "RequiredMinutes": 0, "RequiredSeconds": 0}
+            if m.group(4):  # "for 1 day 2 hours 8 minutes 15 seconds"
+                entry["Necessity"] = 3
+                for n, unit in re.findall(r"(\d+)\s*(day|hour|minute|second)s?", m.group(4), re.I):
+                    entry[f"Required{unit.capitalize()}s"] = int(n)
             (dynamic if m.group(1).lower() == "dynamic" else static).append(entry)
+        elif "remove all existing skills" in f:
+            clear = f["remove all existing skills"].lower() != "no"
+        elif any(k in f for k in ("agent id data source", "logged in timeout data source", "logged out timeout data source")):
+            key = {"agent id data source": "AgentIdDataSource", "logged in timeout data source": "LoggedInTimeoutDataSource",
+                   "logged out timeout data source": "LoggedOutTimeoutDataSource"}[next(iter(f))]
+            extra[key] = next(iter(f.values()))
         elif not line.lower().startswith("skill tagger"):
             ctx.todo(a, f"line '{line}' is not \"Dynamic|Static <name> as optional|mandatory\": not set")
     if not static and not dynamic:
         ctx.todo(a, "no box lists its skills")
-    ctx.note(a, "\"Remove all existing skills\" is on, as in all the live Skill Taggers")
-    return ({"ClearAllSkills": True, "Skills": static, "DynamicSkills": dynamic, "AgentIdDataSource": "",
-             "LoggedInTimeoutDataSource": "", "LoggedOutTimeoutDataSource": "", "InterruptAgentWhilstAway": False},
+    if clear:
+        ctx.note(a, "\"Remove all existing skills\" is on, as in all the live Skill Taggers")
+    return ({"ClearAllSkills": clear, "Skills": static, "DynamicSkills": dynamic, **extra, "InterruptAgentWhilstAway": False},
             _single_next(ctx, a))
 
 
 def _sf_field(label: str) -> tuple[str, str]:
-    """("VoiceCall", "Queue__c") for "Voice Call|Queue"; the record ID for "... ID"."""
+    """("VoiceCall", "Queue__c") for "Voice Call|Queue" (the designs' custom fields); the record ID for "... ID";
+    a standard field as it is, "Account|Name (standard field)"."""
     obj, _, name = label.partition("|")
     obj = re.sub(r"\s+", "", obj)
     name = name.strip()
+    standard = re.match(r"^(.*?)\s*\(standard field\)$", name, re.I)
+    if standard:
+        return obj, re.sub(r"\s+", "", standard.group(1))
     if re.search(r"\bID$", name):
         return obj, "Id"
-    return obj, re.sub(r"\s+", "", name) + "__c"
+    return obj, re.sub(r"\s+", "", name) + ("" if name.endswith("__c") else "__c")
 
 
 def data_connector(ctx: _Context, a: Applet) -> tuple[dict, dict]:
     lines = _lines("\n".join(a.details))
     nxt = {}
     for label, target in a.next:
-        if label.lower() in ("failure", "fail"):
-            nxt["NextAppletInterfaceFailure"] = target
-        else:
-            nxt["NextApplet"] = target
-    if not lines or lines[0].upper() != "UPDATE" or "Source" not in lines:
+        key = {"failure": "NextAppletInterfaceFailure", "fail": "NextAppletInterfaceFailure",
+               "no match": "NextAppletFailure"}.get(label.strip().lower(), "NextApplet")
+        nxt[key] = target
+    other = re.match(r"^Data Connector:\s*(\w+)", lines[0]) if lines else None
+    if other:  # drawn without its definition (it may hold credentials): created empty
+        ctx.create_only[a.name] = (f"a {other.group(1)} Data Connector's definition is not in the design (it may hold "
+                                   "credentials): configure it in the portal")
+        return {}, nxt
+    if lines and lines[0].upper() == "GET (SOQL)":
+        nxt = {}
+        for label, target in a.next:
+            key = {"failure": "NextAppletInterfaceFailure", "no match": "NextAppletFailure"}.get(label.strip().lower(),
+                                                                                              "NextApplet")
+            nxt[key] = target
+        soql = " ".join(lines[1:])
+        return ({**copy.deepcopy(DC_UPDATE_DEFAULTS), "Action": "GetSalesforceData", "ResponseItems": [],
+                 "MatchObjectName": None, "CrmCreationViewModel": {"CrmObjectParameters": []},
+                 "CrmRetrievalViewModel": {"MatchBy": "", "MatchDataSource": None, "FieldToMatch": None,
+                                           "MaxRecords": None, "UseRawSoql": True, "Soql": soql}}, nxt)
+    create = bool(lines) and lines[0].upper() == "CREATE"
+    if not lines or lines[0].upper() not in ("UPDATE", "CREATE") or "Source" not in lines:
         ctx.todo(a, "only a Salesforce UPDATE box (UPDATE / fields / Source / data sources) is understood: "
                     "configure it in the portal")
         return {**copy.deepcopy(DC_UPDATE_DEFAULTS), "ResponseItems": [], "MatchObjectName": "",
@@ -720,6 +841,7 @@ def data_connector(ctx: _Context, a: Applet) -> tuple[dict, dict]:
     ctx.note(a, f"Salesforce field names from the design's labels: {', '.join(p['CrmField'] for p in params)} "
                 "(a label 'X ID' is the record ID; others get __c): check them")
     return ({**copy.deepcopy(DC_UPDATE_DEFAULTS), "ResponseItems": [f"{obj}|Id"], "MatchObjectName": obj,
+             **({"Action": "CreateSalesforceObject"} if create else {}),
              # VCC stores the fields sorted by name (Viessmann-test, 2026-11-30).
              "CrmCreationViewModel": {"CrmObjectParameters": sorted(params, key=lambda p: p["CrmField"])}}, nxt)
 
@@ -733,6 +855,11 @@ def acd(ctx: _Context, a: Applet) -> tuple[dict, dict]:
                              head.group(1) if head else "", re.I):
             groups.append({"Slot": len(groups), "Name": m.group(1).strip(), "DisplayId": m.group(2),
                            "TimedOverflow": m.group(3) or ""})
+    for line in _lines("\n".join(a.details)):  # other settings by field name, "CallRouterAlgorithm = 2"
+        m = re.match(r"^(\w+)\s*=\s*(.*)$", line)
+        if m and m.group(1) in ACD_DEFAULTS and not isinstance(ACD_DEFAULTS[m.group(1)], list):
+            default = ACD_DEFAULTS[m.group(1)]
+            settings[m.group(1)] = m.group(2).strip().lower() == "true" if isinstance(default, bool) else m.group(2).strip()
     if not groups:
         ctx.todo(a, "no box gives its group")
     settings["Groups"] = groups
@@ -746,7 +873,7 @@ def acd(ctx: _Context, a: Applet) -> tuple[dict, dict]:
         else:
             for key, n in zip(ACD_ANNOUNCEMENTS, names):
                 if n:
-                    settings[key] = f"zANN {n}"
+                    settings[key] = DATA_SOURCE.match(n).group(1) if DATA_SOURCE.match(n) else f"zANN {n}"
             ctx.note(a, f"queue announcements {markers[0]}: data sources " +
                      ", ".join(f"zANN {n}" for n in names[:4] if n))
     else:
@@ -754,15 +881,25 @@ def acd(ctx: _Context, a: Applet) -> tuple[dict, dict]:
     nxt = {}
     available: dict[str, str] = {}  # key -> BreakoutAvailable its connector gives
     for label, target in a.next:
-        length = re.search(r"Queue Length\s*=\s*(\d+)", label, re.I)
+        length = re.search(r"Queue Length(?:\s*=\s*(\d+))?", label, re.I)
+        wait = re.search(r"Estimated Wait Time\s*=\s*(\d+)", label, re.I)
         key = re.search(r"Breakout.*?key\s*([0-9])", label, re.I)
         minutes = re.search(r"Time\s*\((\d+)\s*min", label, re.I)
         seconds = re.search(r"Time\s*\((\d+)\s*s", label, re.I)
         matched = False
         if length:
-            settings.update(MaxQueueLength=length.group(1), UnlimitedQueueLength=False)
+            if length.group(1):
+                settings.update(MaxQueueLength=length.group(1), UnlimitedQueueLength=False)
             nxt["MaxQueueApplet"] = target
             matched = True
+        if wait:
+            settings["MaxEstimatedWaitPeriod"] = wait.group(1)
+            nxt["MaxEstimatedWaitApplication"] = target
+            matched = True
+        for word, field_ in (("Agent Reject", "AgentRejectApplet"), ("Agent Hangup", "AgentHangupApplet")):
+            if re.search(word, label, re.I):
+                nxt[field_] = target
+                matched = True
         if key:
             nxt[f"App{key.group(1)}"] = target
             matched = True
@@ -871,10 +1008,121 @@ def call_connect_router(ctx: _Context, a: Applet) -> tuple[dict, dict]:
     return settings, nxt
 
 
+PRIORITY_WORDS = {"highest": 0.9, "higher": 0.75, "normal": 0.5, "lower": 0.25, "lowest": 0.1}
+CR_WHEN = {"immediately": "Immediate", "when delivered to an agent": "Transferred", "manually": "Manual"}
+CI_FIELDS = {"prompt": "InitialTextToSpeak", "maximum digits": "MaxDigitCount", "store in": "DataSource",
+             "input prompts": "TimeoutCount", "confirm": "ConfirmInput", "playback": "PlaybackTextToSpeak",
+             "confirmation": "ConfirmationTextToSpeak"}
+BOT_FIELDS = {"provider": "Provider", "phone number": "AgentForce_PstnNumber", "bot name": "AgentForce_BotName",
+              "sip": "AgentForce_SipSupport", "plan data source": "AgentForce_InteractionPlanDataSourceName",
+              "agent id data source": "AgentForce_AgentIdDataSourceName"}
+
+
+def _fields(lines: list[str]) -> dict[str, str]:
+    """"Key: value" lines, keys in lower case."""
+    out = {}
+    for line in lines:
+        m = re.match(r"^([A-Za-z][A-Za-z ]*?)\s*:\s*(.*)$", line)
+        if m:
+            out[m.group(1).strip().lower()] = m.group(2).strip()
+    return out
+
+
+def _next_by_label(ctx: _Context, a: Applet, labels: dict[str, str], default: str = "NextApplet") -> dict:
+    nxt = {}
+    for label, target in a.next:
+        key = labels.get(label.strip().lower(), default if not label.strip() else None)
+        if key:
+            nxt[key] = target
+        else:
+            ctx.todo(a, f"connector '{label}' to '{target}' is not one this applet has: not set")
+    return nxt
+
+
+def priority(ctx: _Context, a: Applet) -> tuple[dict, dict]:
+    """Queue - Set Priority: a box "Priority: Higher" (Highest, Higher, Normal, Lower, Lowest)."""
+    word = _fields(_lines("\n".join(a.details))).get("priority", "").lower()
+    if word not in PRIORITY_WORDS:
+        ctx.todo(a, f"no box \"Priority: Highest|Higher|Normal|Lower|Lowest\" (found {word!r}): Normal")
+    return {"Priority": PRIORITY_WORDS.get(word, 0.5)}, _next_by_label(ctx, a, {})
+
+
+def call_recording(ctx: _Context, a: Applet) -> tuple[dict, dict]:
+    """Call Recording: "Recording: Start|Pause|Resume", "When: Immediately|When delivered to an agent|Manually"."""
+    f = _fields(_lines("\n".join(a.details)))
+    action = f.get("recording", "").capitalize()
+    when = CR_WHEN.get(f.get("when", "").lower())
+    if action not in ("Start", "Pause", "Resume") or not when:
+        ctx.todo(a, "no box \"Recording: Start|Pause|Resume\" and \"When: Immediately|When delivered to an agent|"
+                    "Manually\": Start, Immediately")
+    return {"Function": action if action in ("Start", "Pause", "Resume") else "Start",
+            "DelayTransfer": when or "Immediate"}, _next_by_label(ctx, a, {})
+
+
+def loop_counter(ctx: _Context, a: Applet) -> tuple[dict, dict]:
+    """Loop Counter: "Maximum Runs: 1-10"; connectors "" (next) and "Maximum Reached"."""
+    runs = _fields(_lines("\n".join(a.details))).get("maximum runs", "")
+    if not runs.isdigit() or not 1 <= int(runs) <= 10:
+        ctx.todo(a, f"no box \"Maximum Runs: 1-10\" (found {runs!r}): 1")
+    return ({"MaximumLoopCount": int(runs) if runs.isdigit() and 1 <= int(runs) <= 10 else 1},
+            _next_by_label(ctx, a, {"maximum reached": export.LC_MAXIMUM}))
+
+
+def callback(ctx: _Context, a: Applet) -> tuple[dict, dict]:
+    """Callback: "Number to Dial: x", "Number to Present: y", "Initial Applet: <plan>: <applet>" (another plan)
+    or a connector "Initial Applet" (this plan; none: return to previous queue); connectors "" (next),
+    "Callback Already Requested", "Failure"."""
+    f = _fields(_lines("\n".join(a.details)))
+    settings = {"CallbackNumberProperty": f.get("number to dial", ""), "PresentedNumberProperty": f.get("number to present", "")}
+    m = re.match(r"^(.+?)\s*/\s*(.+)$", f.get("initial applet", ""))
+    if m:
+        settings.update(CallbackInitialPlan=m.group(1).strip(), CallbackInitialApplet=m.group(2).strip())
+    nxt = _next_by_label(ctx, a, {"callback already requested": "DuplicateCallbackApplet", "failure": "FailureApplet",
+                                  "initial applet": export.CB_INITIAL})
+    return settings, nxt
+
+
+def bot_connector(ctx: _Context, a: Applet) -> tuple[dict, dict]:
+    """Bot Connector: "Provider: Agentforce", "Phone Number:", "Bot Name:", "SIP: Yes|No", "Plan Data Source:",
+    "Agent ID Data Source:"; connectors "Escalation to Agent", "Escalation to Plan", "Failure"."""
+    f = _fields(_lines("\n".join(a.details)))
+    settings = {"InteractionType": "Call", "Provider": f.get("provider") or "Agentforce",
+                "AgentForce_PstnNumber": f.get("phone number", ""), "AgentForce_BotName": f.get("bot name", ""),
+                "AgentForce_SipSupport": f.get("sip", "yes").lower() == "yes",
+                "AgentForce_InteractionPlanDataSourceName": f.get("plan data source", ""),
+                "AgentForce_AgentIdDataSourceName": f.get("agent id data source", ""),
+                "AgentForce_DigitalFallbackQueue": None, "BotProperties": None}
+    if not settings["AgentForce_PstnNumber"]:
+        ctx.todo(a, "no \"Phone Number:\" in its box, which VCC requires")
+    nxt = _next_by_label(ctx, a, {"escalation to agent": "AgentForce_AgentEscalationApplet",
+                                  "escalation to plan": "AgentForce_InteractionPlanEscalationApplet",
+                                  "failure": "AgentForce_FailureApplet"})
+    return settings, nxt
+
+
+def collect_input(ctx: _Context, a: Applet) -> tuple[dict, dict]:
+    """Collect Input: "Prompt:", "Maximum Digits:", "Store In: $(name)", "Input Prompts: Maximum|1-10",
+    "Confirm: Yes|No", "Playback:", "Confirmation:"; connectors "" (next) and "No Input"."""
+    f = _fields(_lines("\n".join(a.details)))
+    store = DATA_SOURCE.match(f.get("store in", ""))
+    prompts = f.get("input prompts", "Maximum")
+    settings = {"InitialTextToSpeak": f.get("prompt", ""), "MaxDigitCount": f.get("maximum digits", ""),
+                "CollectToDataSource": True, "DataSource": store.group(1) if store else f.get("store in", ""),
+                "TimeoutCount": "0" if prompts.lower() == "maximum" else prompts,
+                "ConfirmInput": f.get("confirm", "no").lower() == "yes",
+                "PlaybackTextToSpeak": f.get("playback", ""), "ConfirmationTextToSpeak": f.get("confirmation", "")}
+    if not settings["DataSource"]:
+        ctx.todo(a, "no \"Store In: $(data source)\" in its box, which VCC requires")
+    ctx.todo(a, "its audio files are not in the design: upload them in the portal if it plays any")
+    return settings, _next_by_label(ctx, a, {"no input": "TimeoutApplet"})
+
+
 CONVERTERS = {"SetDataSource": set_data_source, "DataAnnouncer": announcer, "Menu": menu, "DataRouter": data_router,
               "ScheduleRouter": schedule_router, "DialInConfig": dial_in_config, "Shim": route,
               "SkillTagger": skill_tagger, "DataRetriever": data_connector, "ACD": acd,
-              "VirtualAssistant": virtual_assistant, "CallDivert": call_connect_router}
+              "VirtualAssistant": virtual_assistant, "CallDivert": call_connect_router, "Priority": priority,
+              "CallRecording": call_recording, "LoopCounter": loop_counter, "Callback": callback,
+              "BotConnector": bot_connector, "DigitStringCollection": collect_input}
 KINDS = {"SetDataSource": "Set Data Source", "DataAnnouncer": "Announcer", "Menu": "Menu", "DataRouter": "Data Router",
          "ScheduleRouter": "Schedule Router", "DialInConfig": "Dial In Config", "Shim": "Route To Interaction Plan",
          "SkillTagger": "Skill Tagger", "DataRetriever": "Data Connector", "ACD": "ACD",

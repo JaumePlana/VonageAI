@@ -135,9 +135,80 @@ def test_a_page_is_added_to_an_existing_file_and_a_taken_name_refused(tmp_path):
 
 def test_what_the_conventions_do_not_hold_is_listed():
     plan = {**PLAN, "applets": PLAN["applets"] + [
-        {"name": "Loop  Twice", "kind": "Loop Counter", "type": "LoopCounter", "next": {"NextApplet": "Announcer Closed"},
-         "settings": {"MaximumLoops": 2}}]}
+        {"name": "Voice  Mail", "kind": "Voicemail", "type": "VoiceMail", "next": {"NextApplet": "Announcer Closed"},
+         "settings": {}}]}
     gaps = visio_write.draw(plan, META).gaps
-    assert "'Loop  Twice': the name is read back as 'Loop Twice' (letters, digits and single spaces; 50 characters at most)" in gaps
-    assert any(g.startswith("'Loop  Twice': Loop Counter applets have no drawing convention") for g in gaps)
-    assert any(g.startswith("'Loop  Twice': Loop Counter has no colour in the legend") for g in gaps)
+    assert "'Voice  Mail': the name is read back as 'Voice Mail' (letters, digits and single spaces; 50 characters at most)" in gaps
+    assert any(g.startswith("'Voice  Mail': Voicemail applets have no drawing convention") for g in gaps)
+    assert any(g.startswith("'Voice  Mail': Voicemail has no colour in the legend") for g in gaps)
+
+
+ALL_TYPES = {
+    "format": "vccflow.plan/1", "plan": {"name": "All Types", "initialApplet": "Set Start"},
+    "applets": [
+        {"name": "Set Start", "type": "SetDataSource", "next": {"NextApplet": "Priority High"},
+         "settings": {"DataSources": [{"Key": "A", "Value": ""}]}},
+        {"name": "Priority High", "type": "Priority", "next": {"NextApplet": "Record Pause"}, "settings": {"Priority": 0.75}},
+        {"name": "Record Pause", "type": "CallRecording", "next": {"NextApplet": "Loop Twice"},
+         "settings": {"Function": "Pause", "DelayTransfer": "Manual"}},
+        {"name": "Loop Twice", "type": "LoopCounter", "next": {"NextApplet": "CI Input", "NextAppletOnMaximumReached": "CB Back"},
+         "settings": {"MaximumLoopCount": 2}},
+        {"name": "CI Input", "type": "DigitStringCollection", "next": {"NextApplet": "DR Rules", "TimeoutApplet": "CB Back"},
+         "settings": {"InitialTextToSpeak": "Type it", "MaxDigitCount": "11", "CollectToDataSource": True, "DataSource": "Digits",
+                      "TimeoutCount": "0", "ConfirmInput": True, "PlaybackTextToSpeak": "You typed",
+                      "ConfirmationTextToSpeak": "Press 1"}},
+        {"name": "DR Rules", "type": "DataRouter", "next": {"RoutingRules.1": "DIC Many", "DefaultApplet": "Bot Agent"},
+         "settings": {"RoutingRules": [
+             {"LeftHandDataSource": "calltype", "RightHandFixedValue": "1", "RightHandFixedBooleanValue": None, "DataType": 2,
+              "OperatorType": "is less than"},
+             {"LeftHandDataSource": "VoiceCall|Id", "RightHandFixedValue": "", "RightHandFixedBooleanValue": None,
+              "DataType": 0, "OperatorType": "is null"},
+             {"LeftHandDataSource": "Flag", "RightHandFixedValue": None, "RightHandFixedBooleanValue": "True", "DataType": 3,
+              "OperatorType": "equals"}]}},
+        {"name": "DIC Many", "type": "DialInConfig", "next": {"NextApplet.0": "Bot Agent", "NextApplet.3": "CB Back"},
+         "settings": {"SelectedConfiguration": 3, "AltText.0": "Normal", "AltText.3": "Strike"}},
+        {"name": "Bot Agent", "type": "BotConnector",
+         "next": {"AgentForce_AgentEscalationApplet": "CB Back", "AgentForce_FailureApplet": "Route DS"},
+         "settings": {"InteractionType": "Call", "Provider": "Agentforce", "AgentForce_PstnNumber": "+3412", "AgentForce_BotName": "",
+                      "AgentForce_SipSupport": True, "AgentForce_AgentIdDataSourceName": "def",
+                      "AgentForce_InteractionPlanDataSourceName": "abc", "AgentForce_DigitalFallbackQueue": None,
+                      "BotProperties": None}},
+        {"name": "Route DS", "type": "Shim", "next": {"FailureApplet": "CB Back"},
+         "settings": {"RouteType": "Data source", "TargetPlan": "", "TargetApplet": "", "DataSourceName": "$(Account_ID)",
+                      "TransferIvrData": False, "TransferDdi": False, "TransferAgentId": False}},
+        {"name": "CB Back", "type": "Callback", "next": {"NextApplet": "DC Create", "DuplicateCallbackApplet": "ANN TTS"},
+         "settings": {"CallbackNumberProperty": "$(CLID)", "PresentedNumberProperty": "+34564",
+                      "CallbackInitialPlan": "Transfer Call", "CallbackInitialApplet": "LOG Get"}},
+        {"name": "DC Create", "type": "DataRetriever", "next": {"NextApplet": "DC SOQL", "NextAppletInterfaceFailure": "ANN TTS"},
+         "settings": {"DataProvider": "Salesforce", "Action": "CreateSalesforceObject", "ResponseItems": ["Account|Id"],
+                      "MatchObjectName": "Account", "CrmCreationViewModel": {"CrmObjectParameters": [
+                          {"DataSourceType": 0, "CrmField": "Account|Name", "Value": "Lead"},
+                          {"DataSourceType": 0, "CrmField": "Account|Region__c", "Value": "Zone"}]},
+                      "CrmRetrievalViewModel": {"MatchBy": "", "MatchDataSource": None, "FieldToMatch": None,
+                                                "MaxRecords": None, "UseRawSoql": False, "Soql": None}}},
+        {"name": "DC SOQL", "type": "DataRetriever",
+         "next": {"NextApplet": "ANN TTS", "NextAppletFailure": "DC Web", "NextAppletInterfaceFailure": "ANN TTS"},
+         "settings": {"DataProvider": "Salesforce", "Action": "GetSalesforceData", "ResponseItems": [],
+                      "CrmCreationViewModel": {"CrmObjectParameters": []},
+                      "CrmRetrievalViewModel": {"MatchBy": "", "MatchDataSource": None, "FieldToMatch": None, "MaxRecords": None,
+                                                "UseRawSoql": True, "Soql": "SELECT Status FROM Case WHERE ID = '$(Case)'"}}},
+        {"name": "DC Web", "type": "DataRetriever", "next": {"NextApplet": "ANN TTS"},
+         "settings": {"DataProvider": "WebService", "Action": "CallWebService", "ApiInteractionDefinition": "<secret/>"}},
+        {"name": "ANN TTS", "type": "DataAnnouncer", "next": {},
+         "settings": {"AnnouncementType": "Text", "Text": "Hello world", "Voice": "Amy"}},
+    ],
+}
+
+
+def test_every_applet_type_vccflow_copies_reads_back_the_same(tmp_path):
+    d = visio_write.draw(ALL_TYPES, {})
+    out = tmp_path / "all.vsdx"
+    visio_write.write(d, template(tmp_path / "t.vsdx"), out)
+    assert visio_write.round_trip(ALL_TYPES, out, "All Types") == []
+    # A Web Service definition (it may hold credentials) is never drawn.
+    assert "<secret/>" not in zipfile.ZipFile(out).read("visio/pages/page1.xml").decode()
+    assert any("WebService Data Connector drawn without its definition" in g for g in d.gaps)
+    # Data Routers are diamonds.
+    page = zipfile.ZipFile(out).read("visio/pages/page1.xml").decode()
+    router = page[page.index(">DR Rules<") - 3000:page.index(">DR Rules<")]
+    assert "F='Width*0.5'/><Cell N='Y' V='0.0000' F='Height*0'/></Row>" in router  # its first corner: bottom middle

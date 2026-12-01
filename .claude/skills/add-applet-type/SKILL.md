@@ -1,14 +1,14 @@
 ---
 name: add-applet-type
-description: Add support for a new VCC applet type to vccflow from a browser HAR recording, so export-plan, import-plan, copy-plan and compare-plans can handle it. Use when the user adds a HAR for an applet type (e.g. ACD, Router, Data Router, Collect Input) or asks to support copying one. Arguments are the HAR name and the applet type, e.g. "exports/HAR/acd.har ACD".
+description: Add support for a new VCC applet type to vccflow from a browser HAR recording, so export-plan, import-plan, copy-plan, compare-plans, plan-to-visio and visio-import can handle it. Use when the user adds a HAR for an applet type (e.g. ACD, Router, Data Router, Collect Input) or asks to support copying one. Arguments are the HAR name and the applet type, e.g. "exports/HAR/acd.har ACD".
 argument-hint: <har file> [applet type]
 ---
 
 # Add an applet type to vccflow
 
-Turn a HAR of creating and saving an applet into export, import and comparison support, with tests and a live check. Base the code on what the recording shows, never on guesses about the portal.
+Turn a HAR of creating and saving an applet into export, import and comparison support, and its drawing in the Visio design conventions (drawn by plan-to-visio, read by visio-import), with tests and a live check. Base the code on what the recording shows, never on guesses about the portal.
 
-Read `PROGRESS.md` ("Resume here") first, then `src/vccflow/export.py`, `src/vccflow/importer.py`, `src/vccflow/compare.py` and `src/vccflow/portal.py`.
+Read `PROGRESS.md` ("Resume here") first, then `src/vccflow/export.py`, `src/vccflow/importer.py`, `src/vccflow/compare.py`, `src/vccflow/portal.py`, `src/vccflow/visio_plan.py` and `src/vccflow/visio_write.py`.
 
 ## Rules
 
@@ -85,7 +85,18 @@ For a form-based type, also rebuild each recorded save from its response page an
 
 Run `.venv/Scripts/python.exe -m pytest -q`. All must pass.
 
-## 7. Live check
+## 7. Visio: draw and read the type
+
+Every supported type is also drawn by `plan-to-visio` (`src/vccflow/visio_write.py`) and read by `visio-import` (`src/vccflow/visio_plan.py`), in the design conventions. Add the type to both, so a plan drawn and read back loses nothing:
+
+1. **Colour.** The type's shape colour is in `VIESSMANN_COLOURS` (`src/vccflow/visio.py`). If the designs' legend has none, propose a colour that clashes with no other in that map nor with the box colours (`DETAIL_FILLS`, `MARKER_FILL`, `CORE_TARGET`), and ask the user to confirm it. Add its legend name to `KIND_NAMES` (`visio_write.py`).
+2. **Convention.** Propose to the user, before coding, the box text and connector labels, in the style of the others: one white box under the applet with `Key: value` lines (e.g. `Recording: Start` / `When: Immediately`), lists one item per line, an unlabelled connector for the next applet and a short label for each other connection (`Failure`, `No Input`, `Maximum Reached`). Say what each line left out defaults to. Settings a drawing cannot hold (audio, credentials, secrets: never drawn) are listed as gaps instead.
+3. **Writer.** In `visio_write.py`: the box (`_other_box`, or its own function for a complex type) and the connector labels (`FIXED_LABELS`, or in `_labels`). Any connection key without a label must end up in the gaps (`draw` reports it), never dropped silently.
+4. **Reader.** In `visio_plan.py`: a converter `def <type>(ctx, a) -> (settings, next)` in `CONVERTERS`, returning settings in the export format (`unsupported_reason` must accept them), with `ctx.todo` for what the design lacks and `ctx.note` for what it assumed. A type that cannot be saved from a drawing is created empty: `ctx.create_only[a.name] = <why>`.
+5. **Round trip.** Add the type's settings to `COMPARED` in `visio_write.py`, add it to `ALL_TYPES` in `tests/test_visio_write.py` (`round_trip` must be `[]`), and test the converter on its own in `tests/test_visio_plan.py`. Then draw a real plan that has the type (`vccflow plan-to-visio -a <account> "<plan>"`): the report's round trip must show no differences for it.
+6. **Docs.** The convention goes into the README's Visio section.
+
+## 8. Live check
 
 If the portal login has expired, ask the user to run `! .venv/Scripts/vccflow.exe login -a <account>`.
 
@@ -95,8 +106,8 @@ If the portal login has expired, ask the user to run `! .venv/Scripts/vccflow.ex
 4. Run `vccflow compare-plans "<plan>" "<scratch>" --from <a> --to <b>`. A correct copy must show no differences for this type, and the type must not appear under the "Compared through their editor page fields only" note.
 5. Prove the comparison sees changes: compare the plan with another that has the type configured differently, if the account has one, or ask the user to change a setting in the scratch copy. It must report that difference. Don't change the applet yourself unless the user agrees.
 
-## 8. Finish
+## 9. Finish
 
-- Add the type to the supported list in `README.md`.
+- Add the type to the supported list in `README.md`, with its Visio convention.
 - Add the findings to `PROGRESS.md`: endpoints, connection fields, what was tested live, and what wasn't. Update the test count and "Resume here".
 - Report plainly what works, what was tested live, what was only unit-tested, which options the recording didn't cover, and what the comparison still can't see for this type. Don't commit unless asked.

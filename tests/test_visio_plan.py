@@ -164,7 +164,7 @@ def test_a_schedule_from_the_opening_times_and_the_bank_holidays():
         {"start": "13:30:00.0000000", "end": "17:00:00.0000000", "target": "Open"}]
     assert {"name": "Christmas Day 2026", "date": "2026-12-25", "dayDefinition": "Christmas Day 2026",
             "enabled": True} in body["customDays"]
-    half = body["dayDefinitions"]["Bank Holiday 2026-12-24 2026"]["periods"]
+    half = body["dayDefinitions"]["Holiday 2026-12-24 2026"]["periods"]
     assert half == [{"start": "12:00:00.0000000", "end": "23:59:59.9999999", "target": "Holidays"}]
     # No failure connector: a "Set Failure" Set Data Source is added, as in the live plans (user).
     assert router["next"]["FailureApplet"] == "Set Failure Schedule FR OT and Holidays"
@@ -589,3 +589,23 @@ def test_a_call_connect_router_from_its_box_and_connectors():
         "Rotary", 20, 30, True, "AgentAndCaller")  # Group Timeout left out: 30
     assert a["next"] == {"CallCompleteApplet": "Set Done", "UnsuccessfulCallApplet": "Announcer Transfer Failure"}
     assert importer.unsupported_reason(a) is None
+
+
+def test_holidays_in_one_box_in_date_order_with_yearly_days():
+    days, odd = visio_plan.holidays(["Holidays\n25 Dec 2026: Christmas Day\n1 Jan 2027: New Year (yearly)\n"
+                                     "24 Dec 2026 (12:00 - 23:59): Christmas Eve"])
+    assert odd == []
+    assert days == [("2026-12-25", "Christmas Day", visio_plan.ALL_DAY),
+                    ("01-01", "New Year", visio_plan.ALL_DAY),  # yearly: month and day only
+                    ("2026-12-24", "Christmas Eve", ("12:00:00.0000000", "23:59:00.0000000"))]
+    # The designs' boxes still read.
+    days, _ = visio_plan.holidays(["Bank Holidays 2026\n25 Dec (Fri): Christmas Day"])
+    assert days == [("2026-12-25", "Christmas Day", visio_plan.ALL_DAY)]
+
+
+def test_colour_samples_in_a_legend_frame_are_not_applets():
+    d = Drawing()
+    d.add("LEGEND", 50, 50, None, 10, 6)
+    d.add("Set Data Source", 48, 50, visio.VIESSMANN_COLOURS and "#b7dde8", 1.9, 0.5)
+    d.applet("SetDataSource", "Set Real", 0, 0, "Data Source | Value\nX | 1")
+    assert [a["name"] for a in d.design().doc["applets"]] == ["Set Real"]

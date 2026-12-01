@@ -38,6 +38,12 @@ VIESSMANN_COLOURS = {
     "#b418cc": "DigitStringCollection",
     "#f9c499": "VirtualAssistant",
     "#002060": "Shim",  # Route to Interaction Plan, "CORE Function: <plan>"
+    # Not in the designs' legend: proposed by vccflow (2026-12-01) for the other types it copies; to confirm.
+    "#ff99cc": "Priority",  # Queue - Set Priority
+    "#ffc000": "CallRecording",
+    "#00b0f0": "LoopCounter",
+    "#996633": "Callback",
+    "#b1a0c7": "BotConnector",
 }
 CORE_TARGET = "#ffff00"  # the applet jumped to in the CORE plan: not created, it names the route's target
 # Shapes that describe the applet next to them, not applets.
@@ -215,7 +221,7 @@ def _overlapping_labels(page: Page, by_shape: dict[str, Applet], notes: list[str
         found = [(math.dist((a.shape.x, a.shape.y), (by_shape[s2].shape.x, by_shape[s2].shape.y)), lab,
                   by_shape[s2].name)
                  for j, (s2, d2, lab) in enumerate(page.connectors)
-                 if lab and d2 == dst and ends[j] is not None and by_shape.get(s2) is not None
+                 if lab and d2 == dst and s2 != src and ends[j] is not None and by_shape.get(s2) is not None
                  and by_shape[s2].type == a.type and math.dist(ends[i], ends[j]) <= close]
         if not found:
             continue
@@ -238,8 +244,16 @@ def page_applets(page: Page, colours: dict[str, str] = VIESSMANN_COLOURS,
     applets: dict[str, Applet] = {}
     by_shape: dict[str, Applet] = {}
     targets: dict[str, Shape] = {}
+    # Colour samples inside a frame titled "LEGEND" ("LEGENDE UND SHAPE TEMPLATES") are not applets.
+    frames = [s for s in page.shapes.values() if re.match(r"^LEGEND", s.text.strip(), re.I) and s.w > 1 and s.h > 1]
+
+    def in_legend(s: Shape) -> bool:
+        return any(abs(s.x - f.x) <= f.w / 2 and abs(s.y - f.y) <= f.h / 2 for f in frames if f is not s)
+
     for s in page.shapes.values():
         if not s.text:
+            continue
+        if s.fill in colours and in_legend(s):
             continue
         if s.fill in colours:
             name = applet_name(s.text)
