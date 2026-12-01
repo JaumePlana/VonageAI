@@ -609,3 +609,24 @@ def test_colour_samples_in_a_legend_frame_are_not_applets():
     d.add("Set Data Source", 48, 50, visio.VIESSMANN_COLOURS and "#b7dde8", 1.9, 0.5)
     d.applet("SetDataSource", "Set Real", 0, 0, "Data Source | Value\nX | 1")
     assert [a["name"] for a in d.design().doc["applets"]] == ["Set Real"]
+
+
+def test_a_call_connect_router_gets_the_countrys_ringing_audio(tmp_path):
+    (tmp_path / "Ringing_FR.wav").write_bytes(b"RIFF-ringing")
+    d = Drawing()
+    d.add(HEADER, 100, 100, None, 6, 6)
+    d.applet("CallDivert", "Call Connect Router", 0, 0, "Deliver To:\n$(TransferTo)")
+    design = d.design()
+    files = visio_plan.use_media_folder(design, tmp_path)
+    assert [f for f, _ in files] == ["media/Ringing_FR.wav"]
+    ccr = by_name(design)["Call Connect Router"]
+    assert ccr["media"] == [{"property": "RingingAudio", "file": "media/Ringing_FR.wav", "name": "Ringing_FR"}]
+    assert ccr["settings"]["RingingAudio"]["AppletMedia"]["Id"] is None  # filled in with the upload's ID on import
+    assert importer.unsupported_reason(ccr) is None
+    # Without the country's file: warned about.
+    d2 = Drawing()
+    d2.add(HEADER, 100, 100, None, 6, 6)
+    d2.applet("CallDivert", "Call Connect Router", 0, 0, "Deliver To:\n$(TransferTo)")
+    design2 = d2.design()
+    visio_plan.use_media_folder(design2, tmp_path / "none")
+    assert "1 Call Connect Router keep VCC's default ringing audio: no Ringing_<RoutingCountry>.wav in the media folder" in design2.todo

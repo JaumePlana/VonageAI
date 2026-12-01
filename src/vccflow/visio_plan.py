@@ -373,9 +373,8 @@ def announcer(ctx: _Context, a: Applet) -> tuple[dict, dict]:
         settings.update(tts, BargeIn=True)
     elif (kind or "").lower() == "dynamic" and source:
         settings["DataSource"] = source
-    else:
-        settings["AnnouncementType"] = "InternalFile"
-        ctx.todo(a, f"announcement type {kind or 'not given'}: upload or set its audio in the portal")
+    else:  # VCC refuses an uploaded-audio announcer without its file ("'Audio file' field is required.")
+        ctx.create_only[a.name] = f"announcement type {kind or 'not given'}: its audio is not in the design; upload it"
     nxt = {}
     for label, target in a.next:
         if label.lower() in ("failure", "fail"):
@@ -395,9 +394,8 @@ def menu(ctx: _Context, a: Applet) -> tuple[dict, dict]:
         settings.update(tts)
     elif (kind or "").lower() == "dynamic" and source:
         settings["AnnouncementDataSource"] = source
-    else:
-        settings["AnnouncementType"] = "InternalFile"
-        ctx.todo(a, f"announcement type {kind or 'not given'}: upload or set its audio in the portal")
+    else:  # as an Announcer: VCC needs the uploaded file
+        ctx.create_only[a.name] = f"announcement type {kind or 'not given'}: its audio is not in the design; upload it"
     replays = re.search(r"Number of Replays:\s*(\d+)", "\n".join(a.details), re.I)
     if replays:
         settings["TimeoutCount"] = int(replays.group(1))
@@ -1224,11 +1222,13 @@ SILENCE = "Silence.wav"
 
 
 def use_media_folder(design: Design, media: "Path") -> list[tuple[str, "Path"]]:
-    """ACD audio from the design's media folder (user, 2026-12-01): an ACD without queue announcements (or
-    "music only") gets Silence.wav as its first announcement; every ACD gets Ringing_<RoutingCountry>.wav as
-    its ringing tone when the folder has it. Returns (plan file, source file) pairs to copy next to plan.json."""
+    """Audio from the design's media folder (user, 2026-12-01): an ACD without queue announcements (or "music
+    only") gets Silence.wav as its first announcement; every ACD and Call Connect Router gets
+    Ringing_<RoutingCountry>.wav as its ringing tone when the folder has it. Returns (plan file, source file)
+    pairs to copy next to plan.json."""
     acds = [a for a in design.doc["applets"] if a["type"] == "ACD"]
-    if not acds:
+    routers = [a for a in design.doc["applets"] if a["type"] == "CallDivert"]
+    if not acds and not routers:
         return []
     country = design.properties.get("RoutingCountry", "")
     ringing = media / f"Ringing_{country}.wav" if country else None
@@ -1249,8 +1249,22 @@ def use_media_folder(design: Design, media: "Path") -> list[tuple[str, "Path"]]:
         for a in acds:
             a["media"] = [m for m in a.get("media", []) if m["property"] != "RingingAnnouncement"] + [
                 {"property": "RingingAnnouncement", "file": f"media/{ringing.name}", "name": None}]
+        for a in routers:  # its ringing audio, as the editor saves it: the uploaded file's ID in RingingAudio
+            a["settings"]["RingingAudio"] = {"AppletMedia": {"Id": None, "AccountId": 0, "Path": None, "Name": None,
+                                                             "DefaultLanguage": None, "AvailableMediaMetadata": None},
+                                             "TextToSpeech": "", "RuntimeUrl": None}
+            # VCC names this audio after the uploaded file (JPlana, 2026-12-01), unlike an ACD's
+            a["media"] = [m for m in a.get("media", []) if m["property"] != "RingingAudio"] + [
+                {"property": "RingingAudio", "file": f"media/{ringing.name}", "name": ringing.stem}]
         design.todo = [t for t in design.todo if "keep VCC's default ringing tone" not in t]
-        design.notes.append(f"{len(acds)} ACDs get {ringing.name} as their ringing tone")
+        if acds:
+            design.notes.append(f"{len(acds)} ACDs get {ringing.name} as their ringing tone")
+        if routers:
+            design.notes.append(f"{len(routers)} Call Connect Router{'s' if len(routers) > 1 else ''} get "
+                                f"{ringing.name} as {'their' if len(routers) > 1 else 'its'} ringing audio")
+    elif routers:
+        design.todo.append(f"{len(routers)} Call Connect Router{'s' if len(routers) > 1 else ''} keep VCC's default "
+                           "ringing audio: no Ringing_<RoutingCountry>.wav in the media folder")
     return files
 
 
