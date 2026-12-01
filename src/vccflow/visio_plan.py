@@ -46,6 +46,10 @@ ACD_DEFAULTS = {
     "SubsequentAnnouncementDynamic": "", "MusicFileDynamic": "", "WhisperAnnouncementDynamic": "",
     "ObjectPopDataSource": "", "PostUnexpectedPresenceState": "Missed Work", "PostWrapPresenceState": "", "Groups": [],
     "SalesForceDialledNumber": "", "FlowDevName": "", "FallBackQueue": "", "FlowInputParameters": []}
+# "Breakout available" (BreakoutAvailable: "0" Always, "1" First Retry, "2" Second Retry, "3" Third Retry),
+# from the voluntary breakout connectors ("Voluntary Breakout, key 1, second retry"; user, 2026-12-01).
+BREAKOUT_AVAILABLE = {"always": "0", "first retry": "1", "second retry": "2", "third retry": "3"}
+BREAKOUT_WORDING = {v: k.capitalize() for k, v in BREAKOUT_AVAILABLE.items()}
 ACD_ANNOUNCEMENTS = ("Announcement1Dynamic", "Announcement2Dynamic", "Announcement3Dynamic",
                      "SubsequentAnnouncementDynamic")
 MENU_DEFAULTS = {"MessageChoices": None, "Timeout": 5, "MessageTimeout": None, "TimeoutCount": 3,
@@ -723,6 +727,7 @@ def acd(ctx: _Context, a: Applet) -> tuple[dict, dict]:
     else:
         ctx.todo(a, "no queue announcement number: no announcements set")
     nxt = {}
+    available: dict[str, str] = {}  # key -> BreakoutAvailable its connector gives
     for label, target in a.next:
         length = re.search(r"Queue Length\s*=\s*(\d+)", label, re.I)
         key = re.search(r"Breakout.*?key\s*([0-9])", label, re.I)
@@ -736,6 +741,9 @@ def acd(ctx: _Context, a: Applet) -> tuple[dict, dict]:
         if key:
             nxt[f"App{key.group(1)}"] = target
             matched = True
+            when = re.search(r"(always|first retry|second retry|third retry)", label[key.end():], re.I)
+            if when:
+                available[key.group(1)] = BREAKOUT_AVAILABLE[when.group(1).lower()]
         if minutes or seconds:
             settings["QueueTimeoutAsSeconds"] = str(int(minutes.group(1)) * 60 if minutes else int(seconds.group(1)))
             nxt["QueueTimeoutApplet"] = target
@@ -746,6 +754,13 @@ def acd(ctx: _Context, a: Applet) -> tuple[dict, dict]:
         if not matched:
             ctx.todo(a, f"connector {label or '(no label)'!r} to '{target}' is not a breakout vccflow knows "
                         "(Queue Length = n, Voluntary Breakout key n, Time (n minutes), No Agent Logged In): not set")
+    # One setting per ACD: the least restrictive the key connectors give (user); none given: Always.
+    if available:
+        settings["BreakoutAvailable"] = min(available.values())
+        if len(set(available.values())) > 1:
+            given = ", ".join(f"key {k}: {BREAKOUT_WORDING[v]}" for k, v in sorted(available.items()))
+            ctx.note(a, f"its breakout keys give different availabilities ({given}): "
+                        f"{BREAKOUT_WORDING[settings['BreakoutAvailable']]}, the least restrictive (VCC has one per ACD)")
     return settings, nxt
 
 

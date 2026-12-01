@@ -551,3 +551,22 @@ def test_a_mappings_numbers_are_patched_keeping_its_other_channels():
                                                               {"channelType": "Pstn", "address": "7"}]
     admin(api).delete_mapping(m)
     assert api.calls[-1][:2] == ("DELETE", "interaction-plan/mappings/m9")
+
+
+
+@pytest.mark.parametrize("labels, expected", [
+    (["Voluntary Breakout, key 1"], "0"),
+    (["Voluntary Breakout, key 1, second retry"], "2"),
+    (["Voluntary Breakout, key 1, Third Retry", "Voluntary Breakout, key 2"], "3"),  # only key 1 gives one
+    (["Voluntary Breakout, key 1, third retry", "Voluntary Breakout, key 2, first retry"], "1"),  # the least restrictive
+])
+def test_breakout_availability_comes_from_the_key_connectors(labels, expected):
+    d = Drawing()
+    q = d.applet("ACD", "Queue A", 0, 0, "Group: FR Service (3301)")
+    for i, label in enumerate(labels):
+        t = d.applet("SetDataSource", f"Set {i}", 10 + 10 * i, 0, "Data Source | Value\nX | 1")
+        d.link(q, t, label)
+    design = d.design()
+    assert by_name(design)["Queue A"]["settings"]["BreakoutAvailable"] == expected
+    conflict = [n for n in design.notes if "give different availabilities" in n]
+    assert bool(conflict) == (expected == "1")
