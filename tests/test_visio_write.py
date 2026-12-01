@@ -212,3 +212,36 @@ def test_every_applet_type_vccflow_copies_reads_back_the_same(tmp_path):
     page = zipfile.ZipFile(out).read("visio/pages/page1.xml").decode()
     router = page[page.index(">DR Rules<") - 3000:page.index(">DR Rules<")]
     assert "F='Width*0.5'/><Cell N='Y' V='0.0000' F='Height*0'/></Row>" in router  # its first corner: bottom middle
+
+
+def test_the_skills_needed_are_the_static_ones_and_the_values_the_dynamic_ones_can_have():
+    def sds(name, nxt, rows):
+        return {"name": name, "type": "SetDataSource", "next": {"NextApplet": nxt} if nxt else {},
+                "settings": {"DataSources": [{"Key": k, "Value": v} for k, v in rows]}}
+    doc = {"plan": {"name": "P", "initialApplet": "Set Gas"}, "applets": [
+        sds("Set Gas", "Tagger", [("SkillSelection1", "$(RoutingCountry) Service Gas Voice")]),
+        sds("Set Oil", "Tagger", [("SkillSelection1", "$(RoutingCountry) Service Oil Voice")]),
+        sds("Set Elsewhere", None, [("SkillSelection1", "Not On The Way")]),  # does not lead to the tagger
+        sds("Set Language", "Set Gas", [("SkillLanguage", "$(RoutingCountry) $(Language)"), ("Language", "FR")]),
+        {"name": "Tagger", "type": "SkillTagger", "next": {}, "settings": {
+            "Skills": [{"Name": "Chat", "Necessity": 2}],
+            "DynamicSkills": [{"Name": "SkillSelection1"}, {"Name": "SkillLanguage"}, {"Name": "FromCore"}]}}]}
+    skills, warnings = visio_write.needed_skills(doc, {"interactionProperties": [{"key": "RoutingCountry", "value": "FR"}]})
+    assert skills == ["Chat", "FR FR", "FR Service Gas Voice", "FR Service Oil Voice"]
+    assert warnings == ["'Tagger': dynamic skill FromCore is set by nothing on the way to it in this plan (a CORE plan or "
+                        "a Data Connector may set it): its skills are not listed"]
+
+
+def test_every_applet_is_below_all_that_lead_to_it_and_only_loops_point_up():
+    def sds(name, *targets):
+        return {"name": name, "type": "SetDataSource", "next": dict(zip(("NextApplet",), targets)),
+                "settings": {"DataSources": []}}
+    menu = {"name": "Menu", "type": "Menu", "next": {"Choices.1": "Short", "Choices.2": "Long 1", "TimeoutApplet": "Menu"},
+            "settings": {"AnnouncementType": "ExternalFile", "AnnouncementDataSource": "M", "TimeoutCount": 3,
+                         "Timeout": 5, "BargeIn": True}}
+    doc = {"plan": {"name": "P", "initialApplet": "Start"}, "applets": [
+        sds("Start", "Menu"), menu, sds("Short", "End"), sds("Long 1", "Long 2"), sds("Long 2", "End"), sds("End", "Start")]}
+    rows = visio_write._layers(doc)
+    row = {n: i for i, layer in enumerate(rows) for n in layer}
+    assert row["End"] > row["Long 2"] > row["Long 1"] > row["Menu"] > row["Start"]  # "End" below the long way
+    assert row["End"] > row["Short"]

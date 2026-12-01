@@ -48,7 +48,7 @@ OB_CLID = {"CustomerClid": "Customer CLID", "InteractionPlanClid": "Interaction 
 DAY_ABBR = ("Mo", "Tu", "We", "Th", "Fr", "Sa", "Su")
 MONTH_ABBR = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
-APPLET_W, APPLET_H = 2.6, 0.8
+APPLET_W, APPLET_H = 1.9, 1.9  # squares, diamonds alike (user, 2026-12-01); names wrap inside
 GAP_X, GAP_Y, BOX_GAP = 0.9, 1.4, 0.05
 CHAR_W, LINE_H = 0.075, 0.17  # inches per character and per line at the boxes' font size
 
@@ -553,30 +553,65 @@ def _layers(doc: dict) -> list[list[str]]:
     targets = {t for ts in edges.values() for t in ts}
     start = [doc["plan"].get("initialApplet")] if doc["plan"].get("initialApplet") in names else []
     start += [n for n in names if n not in targets and n not in start]
+    # Top to bottom (user, 2026-12-01): every applet below all the applets leading to it; only a loop's way
+    # back points up. The loops' back edges are found by a depth-first walk from the start, then each applet
+    # goes one row below the lowest of its predecessors (longest path).
+    back: set[tuple[str, str]] = set()
+    state: dict[str, int] = {}  # 1 on the walk's path, 2 done
+    for root in start + names:
+        if root in state:
+            continue
+        stack = [(root, iter(edges[root]))]
+        state[root] = 1
+        while stack:
+            n, it = stack[-1]
+            t = next(it, None)
+            if t is None:
+                state[n] = 2
+                stack.pop()
+            elif state.get(t) == 1:
+                back.add((n, t))
+            elif t not in state:
+                state[t] = 1
+                stack.append((t, iter(edges[t])))
+    forward = {n: [t for t in edges[n] if (n, t) not in back] for n in names}
+    preds: dict[str, list[str]] = {n: [] for n in names}
+    for n, ts in forward.items():
+        for t in ts:
+            preds[t].append(n)
     depth: dict[str, int] = {}
-    queue = [(n, 0) for n in start]
-    while True:
-        while queue:
-            n, k = queue.pop(0)
-            if n in depth:
-                continue
-            depth[n] = k
-            queue += [(t, k + 1) for t in edges[n] if t not in depth]
-        rest = [n for n in names if n not in depth]
-        if not rest:
-            break
-        queue = [(rest[0], max(depth.values(), default=-1) + 1)]
+    order = [n for n in names if not preds[n]]
+    remaining = {n: len(preds[n]) for n in names}
+    while order:
+        n = order.pop(0)
+        depth[n] = max((depth[p] + 1 for p in preds[n]), default=0)
+        for t in forward[n]:
+            remaining[t] -= 1
+            if remaining[t] == 0:
+                order.append(t)
+    for n in names:  # (a cycle the walk did not break: should not happen)
+        depth.setdefault(n, 0)
     layers: list[list[str]] = [[] for _ in range(max(depth.values(), default=-1) + 1)]
     for n in names:
         layers[depth[n]].append(n)
-    # One pass of barycentres: each layer ordered by the mean position of its parents.
+    # Barycentres, down then up then down: each row ordered by the mean position of its neighbours, so
+    # connectors cross less.
     position = {n: i for i, n in enumerate(layers[0])} if layers else {}
-    for layer in layers[1:]:
-        def bary(n: str) -> float:
-            ps = [position[p] for p, ts in edges.items() if n in ts and p in position]
-            return sum(ps) / len(ps) if ps else 1e9
-        layer.sort(key=bary)
-        position.update({n: i for i, n in enumerate(layer)})
+
+    def sweep(rows: list[list[str]], neighbours) -> None:
+        for layer in rows:
+            def bary(n: str) -> float:
+                ps = [position[p] for p in neighbours(n) if p in position]
+                return sum(ps) / len(ps) if ps else position.get(n, 1e9)
+            layer.sort(key=bary)
+            position.update({n: i for i, n in enumerate(layer)})
+
+    for row in layers:
+        position.update({n: i for i, n in enumerate(row)})
+    for _ in range(2):
+        sweep(layers[1:], lambda n: preds[n])
+        sweep(list(reversed(layers[:-1])), lambda n: forward[n])
+    sweep(layers[1:], lambda n: preds[n])
     return layers
 
 
@@ -637,6 +672,69 @@ def _layout(d: Drawing, doc: dict, blocks: dict[str, dict], by_name: dict[str, d
                 d.links.append((shapes[n].id, shapes[target].id, b["labels"][k]))
 
 
+def needed_skills(doc: dict, meta: dict | None = None, numbers: list[dict] | None = None) -> tuple[list[str], list[str]]:
+    """The skills the plan's Skill Taggers need (user, 2026-12-01): their static skills, and the values their
+    dynamic skills' data sources can have when the call reaches them: the values the Set Data Source applets on
+    the way to the tagger set, with $(...) filled in from the same, the plan's data sources and the numbers'.
+    Returns (skills, warnings for the values that cannot be resolved)."""
+    names = {a["name"] for a in doc["applets"]}
+    preds: dict[str, set[str]] = {n: set() for n in names}
+    for a in doc["applets"]:
+        for t in a.get("next", {}).values():
+            if t in preds:
+                preds[t].add(a["name"])
+    by_name = {a["name"]: a for a in doc["applets"]}
+    general: dict[str, set[str]] = {}
+    for p in (meta or {}).get("interactionProperties") or []:
+        general.setdefault(p["key"], set()).add(p["value"])
+    for n in numbers or []:
+        for k, v in (n.get("properties") or {}).items():
+            general.setdefault(k, set()).add(v)
+    skills: set[str] = set()
+    warnings: list[str] = []
+    for tagger in (a for a in doc["applets"] if a["type"] == "SkillTagger"):
+        skills.update(s["Name"] for s in tagger["settings"].get("Skills") or [])
+        dynamic = [s["Name"] for s in tagger["settings"].get("DynamicSkills") or []]
+        if not dynamic:
+            continue
+        seen, todo = set(), [tagger["name"]]  # every applet the call can come through before the tagger
+        while todo:
+            for p in preds.get(todo.pop(), ()):
+                if p not in seen:
+                    seen.add(p)
+                    todo.append(p)
+        values = {k: set(v) for k, v in general.items()}
+        for n in seen:
+            if by_name[n]["type"] == "SetDataSource":
+                for row in by_name[n]["settings"].get("DataSources") or []:
+                    values.setdefault(row["Key"], set()).add(row["Value"])
+
+        def expand(text: str, depth: int = 0) -> set[str]:
+            m = re.search(r"\$\(([^()]+)\)", text)
+            if not m or depth > 5:
+                return {text}
+            options = {v for v in values.get(m.group(1), ()) if f"$({m.group(1)})" not in v}
+            out: set[str] = set()
+            for v in options or {m.group(0)}:
+                if v == m.group(0):
+                    return {text}
+                out |= expand(text.replace(m.group(0), v, 1), depth + 1)
+            return out
+
+        for ds in dynamic:
+            found = set().union(*(expand(v) for v in values.get(ds, set()))) if values.get(ds) else set()
+            plain = {v for v in found if "$(" not in v and v}
+            skills.update(plain)
+            odd = sorted(v for v in found if "$(" in v)
+            if not values.get(ds):
+                warnings.append(f"'{tagger['name']}': dynamic skill {ds} is set by nothing on the way to it in this plan "
+                                "(a CORE plan or a Data Connector may set it): its skills are not listed")
+            elif odd:
+                warnings.append(f"'{tagger['name']}': dynamic skill {ds} can be {', '.join(odd)}, which cannot be resolved "
+                                "here: not listed")
+    return sorted(skills, key=str.lower), warnings
+
+
 def _header(d: Drawing, doc: dict, plan: dict, meta: dict | None, numbers: list[dict] | None,
             kind: str | None, legends: dict[tuple, str], blocks: dict[str, dict]) -> None:
     """Above the flow, clear of it: the plan's title; a frame "INTERACTION PLAN DEFINITION" with the header box
@@ -664,7 +762,8 @@ def _header(d: Drawing, doc: dict, plan: dict, meta: dict | None, numbers: list[
     groups = {(g["DisplayId"], g["Name"]) for a in doc["applets"] if a["type"] == "ACD" for g in a["settings"].get("Groups") or []}
     if groups:
         definition.append([Box("List of Groups:\n" + "\n".join(f"{n} ({i})" for i, n in sorted(groups))).size()])
-    skills = sorted({s["Name"] for a in doc["applets"] if a["type"] == "SkillTagger" for s in a["settings"].get("Skills") or []})
+    skills, unresolved = needed_skills(doc, meta, numbers)
+    d.gaps += unresolved
     if skills:
         definition.append([Box("List of Skills:\n" + "\n".join(skills)).size()])
     # The legend: one sample per colour the page uses, then the queue announcement legends.
@@ -780,7 +879,7 @@ def _shape_xml(b: Box, page_h: float) -> str:
                           + _cell("Y", py * h, f"Height*{py}") + "</Row>" for i, (px, py) in enumerate(corners))
                 + "</Section>")
         return (f"<Shape ID='{b.id}' Type='Shape' LineStyle='3' FillStyle='3' TextStyle='3'>"
-                f"{xml.replace(_cell('TxtWidth', w, 'Width*1'), _cell('TxtWidth', w * 0.7, 'Width*0.7'))}"
+                f"{xml.replace(_cell('TxtWidth', w, 'Width*1'), _cell('TxtWidth', w * 0.62, 'Width*0.62'))}"
                 f"<Text>{escape(b.text)}</Text></Shape>")
     xml += ("<Section N='Geometry' IX='0'><Cell N='NoFill' V='0'/><Cell N='NoLine' V='0'/><Cell N='NoShow' V='0'/>"
             "<Row T='MoveTo' IX='1'>" + _cell("X", 0, "Width*0") + _cell("Y", 0, "Height*0") + "</Row>"
