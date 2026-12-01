@@ -172,6 +172,15 @@ class PlanAdmin(ScopedApi):
         body.update(changes)
         return self._call("PATCH", f"{self.base}/{PLANS}/{plan['id']}", PLAN_WRITE, json=body).json()
 
+    def archive_plan(self, plan: dict, now=None) -> dict:
+        """"Delete" a plan as VCC Admin does (0027, 0071): archive it, renamed "<name><YYYY-MM-DD-hh-mm>" so its
+        name is free again. Its applets stay in the archived plan."""
+        from datetime import datetime
+        self._require_writes()
+        stamp = (now or datetime.now()).strftime("%Y-%m-%d-%I-%M")
+        return self._call("PATCH", f"{self.base}/{PLANS}/{plan['id']}", PLAN_WRITE,
+                          json={"archived": True, "name": f"{plan['name']}{stamp}"}).json()
+
     def list_destinations(self, channel: str) -> list[dict]:
         return self._call("GET", f"{self.base}/address/{channel}", ADDRESS_READ).json()
 

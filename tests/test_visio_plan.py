@@ -630,3 +630,10 @@ def test_a_call_connect_router_gets_the_countrys_ringing_audio(tmp_path):
     design2 = d2.design()
     visio_plan.use_media_folder(design2, tmp_path / "none")
     assert "1 Call Connect Router keep VCC's default ringing audio: no Ringing_<RoutingCountry>.wav in the media folder" in design2.todo
+
+
+def test_a_plan_is_deleted_as_vcc_admin_does_archived_and_renamed():
+    from datetime import datetime
+    api = FakeApi()
+    admin(api).archive_plan({"id": "p1", "name": "Test POC 2"}, now=datetime(2026, 11, 30, 14, 43))
+    assert api.calls[-1] == ("PATCH", "interaction-plan/plans/p1", {"archived": True, "name": "Test POC 22026-11-30-02-43"})
