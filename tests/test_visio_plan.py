@@ -570,3 +570,22 @@ def test_breakout_availability_comes_from_the_key_connectors(labels, expected):
     assert by_name(design)["Queue A"]["settings"]["BreakoutAvailable"] == expected
     conflict = [n for n in design.notes if "give different availabilities" in n]
     assert bool(conflict) == (expected == "1")
+
+
+
+def test_a_call_connect_router_from_its_box_and_connectors():
+    d = Drawing()
+    c = d.applet("CallDivert", "Call Connect Router", 0, 0,
+                 "Deliver To:\n$(TransferTo)\n+41444448178\nDistribution: Rotary\nNo Answer Timeout: 20 s\n"
+                 "Try Agents More Than Once: Yes\nWhisper: Agent and Caller")
+    ok = d.applet("SetDataSource", "Set Done", 10, 0, "Data Source | Value\nX | 1")
+    ko = d.applet("DataAnnouncer", "Announcer Transfer Failure", 20, 0, "Announcement Type: Dynamic\nAnnounce From: $(zANN F)")
+    d.link(c, ok, "Connected")
+    d.link(c, ko, "Not Connected")
+    a = by_name(d.design())["Call Connect Router"]
+    s = a["settings"]
+    assert s["DeliveryNumbers"] == [{"Value": "$(TransferTo)"}, {"Value": "+41444448178"}]
+    assert (s["DistributionType"], s["NoAnswerTimeout"], s["GroupTimeout"], s["RetryAgents"], s["WhisperOption"]) == (
+        "Rotary", 20, 30, True, "AgentAndCaller")  # Group Timeout left out: 30
+    assert a["next"] == {"CallCompleteApplet": "Set Done", "UnsuccessfulCallApplet": "Announcer Transfer Failure"}
+    assert importer.unsupported_reason(a) is None

@@ -78,7 +78,8 @@ PROPERTY_LINE = re.compile(r"^([^=|]+?)\s+[=|]\s+(.+)$")
 DATA_SOURCE = re.compile(r"^\$\(([^()]+)\)$")
 GROUP_TEXT = re.compile(r"^(.+?)\s*\((\d+)\)$")
 NUMBER_BOX = re.compile(r"^\+?(\d{6,})\b(?:\s*\((.*)\))?")
-QUEUE_LEGEND = re.compile(r"Queue Announcements\s+Name:\s*(\S+)", re.I)
+QUEUE_LEGEND = re.compile(r"Queue Announcements(?:\s*\((First|Second|Third|Subsequent)\))?\s+Name:\s*(\S+)", re.I)
+LEGEND_SLOTS = ("first", "second", "third", "subsequent")
 TIME_RANGE = re.compile(r"(\d{1,2})[:.](\d{2})\s*-\s*(\d{1,2})[:.](\d{2})")
 DAY_SPEC = re.compile(r"^([A-Za-z]{2})[a-z]*\.?(?:\s*-\s*([A-Za-z]{2})[a-z]*\.?)?\s*\.?:\s*(.*)$")
 HOLIDAY_HEADER = re.compile(r"^Bank Holidays\s+(\d{4})$", re.I)
@@ -265,20 +266,30 @@ def read_list(boxes: list[Shape], title: str) -> list[str]:
 
 
 def queue_legends(page: Page, applets: list[Applet]) -> dict[str, list[str]]:
-    """Marker number -> the queue announcement names its legend gives, in order ("Music only": none).
-    A legend is the boxes nearest to a marker that sits on no applet."""
+    """Marker number -> the queue announcement names its legend gives, first to subsequent ("" for none;
+    "Music only": none). A legend is the boxes nearest to a marker that sits on no applet. A name given its
+    place ("Queue Announcements (Second)") takes it; the others follow by name (WaitingQueue2a, 2b...)."""
     from vccflow.visio import is_marker
     taken = {b.id for a in applets for b in a.boxes}
     markers = [s for s in page.shapes.values() if is_marker(s) and s.id not in taken]
     legends: dict[str, list[str]] = {m.text: [] for m in markers}
     if not markers:
         return legends
+    found: dict[str, list[tuple[str | None, str]]] = {m.text: [] for m in markers}
     for s in page.shapes.values():
         hit = QUEUE_LEGEND.search(s.text)
         if hit and s.id not in taken:
             nearest = min(markers, key=lambda m: abs(m.x - s.x) + abs(m.y - s.y))
-            legends[nearest.text].append(hit.group(1))
-    return {k: sorted(v) for k, v in legends.items()}
+            found[nearest.text].append((hit.group(1), hit.group(2)))
+    for k, items in found.items():
+        slots = ["", "", "", ""]
+        for place, name in items:
+            if place:
+                slots[LEGEND_SLOTS.index(place.lower())] = name
+        rest = iter(sorted(name for place, name in items if not place))
+        legends[k] = [s or next(rest, "") for s in slots] if items else []
+        legends[k] = legends[k][:max((i + 1 for i, s in enumerate(legends[k]) if s), default=0)]
+    return legends
 
 
 # --- applets ---
@@ -494,8 +505,10 @@ def _period(h1, m1, h2, m2) -> tuple[str, str]:
     return f"{int(h1):02d}:{m1}:00.0000000", end
 
 
-def opening_times(text: str) -> dict[int, list[tuple[str, str]]]:
-    """Weekday (0 Monday) -> opening periods, from "Mo-Fr.: 8:00-12:00" (continued by "and 13:30-17:00")."""
+def opening_times(text: str) -> dict[int, list[tuple[str, str, str | None]]]:
+    """Weekday (0 Monday) -> periods (start, end, status), from "Mo-Fr.: 8:00-12:00" (continued by "and
+    13:30-17:00"); a line ending in a status in brackets, "Sa: 08:00-16:30 (WeekEnd)", gives its periods that
+    status (None: the open status)."""
     week: dict[int, list] = {}
     days: list[int] = []
     for line in _lines(text):
@@ -507,9 +520,10 @@ def opening_times(text: str) -> dict[int, list[tuple[str, str]]]:
             rest = m.group(3)
         else:
             rest = line
+        status = re.search(r"\(([^()]*[A-Za-z][^()]*)\)\s*$", rest)
         for r in TIME_RANGE.findall(rest):
             for d in days:
-                week.setdefault(d, []).append(_period(*r))
+                week.setdefault(d, []).append((*_period(*r), status.group(1).strip() if status else None))
     return week
 
 
@@ -518,12 +532,14 @@ def holidays(texts: list[str]) -> tuple[list[tuple[str, str, tuple[str, str]]], 
     "24.12 (12:00 - 0:00)"; and the lines not understood."""
     days, odd = [], []
     for text in texts:
-        lines = _lines(text)
-        head = HOLIDAY_HEADER.match(lines[0]) if lines else None
-        if not head:
-            continue
-        year = int(head.group(1))
-        for line in lines[1:]:
+        year = None
+        for line in _lines(text):  # a box may hold several years, each under its header
+            head = HOLIDAY_HEADER.match(line)
+            if head:
+                year = int(head.group(1))
+                continue
+            if year is None:
+                continue
             m = HOLIDAY_DAY.match(line)
             month = (MONTHS.get(m.group(2).lower()) if m.group(2) else int(m.group(3))) if m else None
             if not m or not month:
@@ -589,8 +605,11 @@ def schedule_router(ctx: _Context, a: Applet) -> tuple[dict, dict]:
             "customDays": []}
     for d, periods in sorted(week.items()):
         key = f"_regularDay{DAYS[d].capitalize()}"
-        body["dayDefinitions"][key] = {"periods": [{"start": s, "end": e, "target": open_status or "Open"}
-                                                   for s, e in periods]}
+        for s, e, status in periods:
+            if status and status not in statuses:
+                ctx.todo(a, f"schedule '{name}': status '{status}' of the opening times has no connector")
+        body["dayDefinitions"][key] = {"periods": [{"start": s, "end": e, "target": status or open_status or "Open"}
+                                                   for s, e, status in periods]}
         body["dayOfWeek"][DAYS[d]] = key
     if holiday:
         days, odd = holidays(ctx.holidays)
@@ -629,7 +648,11 @@ def dial_in_config(ctx: _Context, a: Applet) -> tuple[dict, dict]:
 
 
 def route(ctx: _Context, a: Applet) -> tuple[dict, dict]:
-    plan = re.sub(r"\s+", " ", a.shape.text).strip()
+    # The CORE plan: a box "Interaction Plan: <plan>" next to the route (as in the CH designs, and as
+    # plan-to-visio draws it, the applet's name being another), else the shape's text.
+    named = next((m.group(1).strip() for d in a.details
+                  if (m := re.match(r"^Interaction Plan\s*[:=]?\s*(.+)$", d.replace("\n", " "), re.I))), None)
+    plan = named or re.sub(r"\s+", " ", a.shape.text).strip()
     if not a.core_target:
         ctx.todo(a, f"no yellow shape names the applet to jump to in '{plan}'")
     if not a.next:  # on purpose (user, 2026-11-30): the call ends in the CORE plan
@@ -704,11 +727,12 @@ def data_connector(ctx: _Context, a: Applet) -> tuple[dict, dict]:
 def acd(ctx: _Context, a: Applet) -> tuple[dict, dict]:
     settings = copy.deepcopy(ACD_DEFAULTS)
     groups = []
-    for d in a.details:  # "Group: FR Service (3301)", the group on the same line or the next ones
+    for d in a.details:  # "Group: FR Service (3301)"; "Groups: A (1), B (2), overflow after 420 s"
         head = re.match(r"^Groups?:\s*(.*)$", d.replace("\n", " "), re.I)
-        for m in re.finditer(r"([^,()]+?)\s*\((\d+)\)", head.group(1) if head else ""):
+        for m in re.finditer(r"([^,()]+?)\s*\((\d+)\)(?:,?\s*overflow after\s*(\d+)\s*s)?",
+                             head.group(1) if head else "", re.I):
             groups.append({"Slot": len(groups), "Name": m.group(1).strip(), "DisplayId": m.group(2),
-                           "TimedOverflow": ""})
+                           "TimedOverflow": m.group(3) or ""})
     if not groups:
         ctx.todo(a, "no box gives its group")
     settings["Groups"] = groups
@@ -721,9 +745,10 @@ def acd(ctx: _Context, a: Applet) -> tuple[dict, dict]:
             ctx.note(a, f"queue announcements {markers[0]}: music only")
         else:
             for key, n in zip(ACD_ANNOUNCEMENTS, names):
-                settings[key] = f"zANN {n}"
+                if n:
+                    settings[key] = f"zANN {n}"
             ctx.note(a, f"queue announcements {markers[0]}: data sources " +
-                     ", ".join(f"zANN {n}" for n in names[:4]))
+                     ", ".join(f"zANN {n}" for n in names[:4] if n))
     else:
         ctx.todo(a, "no queue announcement number: no announcements set")
     nxt = {}
@@ -795,10 +820,61 @@ def virtual_assistant(ctx: _Context, a: Applet) -> tuple[dict, dict]:
              **VA_DEFAULTS, "VonageAiKeySet": True}, nxt)
 
 
+# Call Connect Router (user, 2026-12-01): a box "Deliver To:" (one number per line: $(data source) or
+# +<country><digits>), "Distribution: Sequential|Rotary", "No Answer Timeout: 15 s", "Group Timeout: 30 s",
+# "Try Agents More Than Once: Yes|No", "Whisper: Off|Agent|Agent and Caller"; a line left out takes these
+# values (BE Hotline Voice's). Connectors "Connected" (CallCompleteApplet), "Not Connected"
+# (UnsuccessfulCallApplet). Its audio is not drawn.
+CCR_DEFAULTS = {"DeliveryNumbers": [], "DistributionType": "Sequential", "NoAnswerTimeout": 15, "RetryAgents": False,
+                "GroupTimeout": 30, "RingingAudio": None, "WhisperAudio": None, "WhisperOption": "Off",
+                "OnHoldAnnouncement": None, "OnHoldAnnouncementPath": "", "WhisperAudioPath": "", "SendToAllAgents": False}
+CCR_WHISPER = {"off": "Off", "agent": "Agent", "agent and caller": "AgentAndCaller"}
+CCR_LABELS = {"connected": "CallCompleteApplet", "not connected": "UnsuccessfulCallApplet"}
+
+
+def call_connect_router(ctx: _Context, a: Applet) -> tuple[dict, dict]:
+    settings = copy.deepcopy(CCR_DEFAULTS)
+    numbers, in_numbers = [], False
+    for line in _lines("\n".join(a.details)):
+        m = re.match(r"^([A-Za-z ]+):\s*(.*)$", line)
+        key = m.group(1).strip().lower() if m else None
+        value = m.group(2).strip() if m else line
+        if key == "deliver to":
+            in_numbers = True
+            if value:
+                numbers.append(value)
+            continue
+        if key is None and in_numbers:
+            numbers.append(line)
+            continue
+        in_numbers = False
+        if key == "distribution" and value.capitalize() in ("Sequential", "Rotary"):
+            settings["DistributionType"] = value.capitalize()
+        elif key in ("no answer timeout", "group timeout") and re.match(r"^\d+", value):
+            settings["NoAnswerTimeout" if key.startswith("no") else "GroupTimeout"] = int(re.match(r"^\d+", value).group(0))
+        elif key == "try agents more than once" and value.lower() in ("yes", "no"):
+            settings["RetryAgents"] = value.lower() == "yes"
+        elif key == "whisper" and value.lower() in CCR_WHISPER:
+            settings["WhisperOption"] = CCR_WHISPER[value.lower()]
+        else:
+            ctx.todo(a, f"line '{line}' is not a Call Connect Router setting: ignored")
+    settings["DeliveryNumbers"] = [{"Value": n} for n in numbers]
+    if not numbers:
+        ctx.todo(a, "no box gives its delivery numbers (\"Deliver To:\")")
+    nxt = {}
+    for label, target in a.next:
+        key = CCR_LABELS.get(label.strip().lower())
+        if key:
+            nxt[key] = target
+        else:
+            ctx.todo(a, f"connector '{label}' to '{target}' is neither Connected nor Not Connected: not set")
+    return settings, nxt
+
+
 CONVERTERS = {"SetDataSource": set_data_source, "DataAnnouncer": announcer, "Menu": menu, "DataRouter": data_router,
               "ScheduleRouter": schedule_router, "DialInConfig": dial_in_config, "Shim": route,
               "SkillTagger": skill_tagger, "DataRetriever": data_connector, "ACD": acd,
-              "VirtualAssistant": virtual_assistant}
+              "VirtualAssistant": virtual_assistant, "CallDivert": call_connect_router}
 KINDS = {"SetDataSource": "Set Data Source", "DataAnnouncer": "Announcer", "Menu": "Menu", "DataRouter": "Data Router",
          "ScheduleRouter": "Schedule Router", "DialInConfig": "Dial In Config", "Shim": "Route To Interaction Plan",
          "SkillTagger": "Skill Tagger", "DataRetriever": "Data Connector", "ACD": "ACD",
@@ -818,7 +894,7 @@ def convert(page: Page, applets: list[Applet], read_notes: list[str] | None = No
         m = GROUP_TEXT.match(line)
         if m:
             groups[m.group(2)] = {"groupDisplayId": m.group(2), "groupName": m.group(1)}
-    holiday_texts = [s.text for s in page.shapes.values() if HOLIDAY_HEADER.match(_lines(s.text)[0] if s.text else "")]
+    holiday_texts = [s.text for s in page.shapes.values() if any(HOLIDAY_HEADER.match(x) for x in _lines(s.text))]
     ctx = _Context(design, applets, queue_legends(page, applets), holiday_texts)
     out = []
     for a in applets:
@@ -849,7 +925,8 @@ def convert(page: Page, applets: list[Applet], read_notes: list[str] | None = No
                            "media folder; upload the country's ringing tone in the portal")
     design.reporting_group = reporting_group(page, design)
     # The initial applet: the one no connector leads to.
-    targets = {t for e in out for t in e["next"].values()}
+    # (the drawn connectors count: an applet type without converter keeps its connections on the page)
+    targets = {t for e in out for t in e["next"].values()} | {t for x in applets for _, t in x.next}
     starts = [e["name"] for e in out if e["name"] not in targets]
     initial = starts[0] if len(starts) == 1 else None
     if initial is None:

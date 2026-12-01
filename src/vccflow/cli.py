@@ -666,6 +666,53 @@ def _mapping_numbers(mapping: dict) -> list[str]:
     return [c.get("address") for c in to.get("channelAddresses") or [] if c.get("channelType") == "Pstn"]
 
 
+def cmd_plan_to_visio(args: argparse.Namespace) -> None:
+    """Draw an Interaction Plan as a Visio page (the reverse of visio-import), read-only on VCC."""
+    from vccflow import visio_write
+    from vccflow.plan_admin import PlanAdmin
+    portal, api = _portal(args)
+    plan_id, plan_name = poc.resolve_plan(args.plan, portal, api)
+    folder = Path(args.export) if args.export else None
+    if folder is None:
+        folder, _ = _export(portal, api, plan_id, None)
+    doc = json.loads((folder / "plan.json").read_text(encoding="utf-8"))
+    account = portal.account
+    admin = PlanAdmin(account)
+    meta = next((p for p in admin.list_plans() if p.get("id") == plan_id), {})
+    pstn = {d.get("address"): d for d in admin.list_destinations("pstn")}
+    numbers = []
+    for m in admin.list_mappings():
+        if m.get("interactionPlan") != plan_id:
+            continue
+        for c in ((m.get("rules") or {}).get("toAddress") or {}).get("channelAddresses") or []:
+            if c.get("channelType") == "Pstn" and c.get("address") not in {n["address"] for n in numbers}:
+                dest = pstn.get(c["address"], {})
+                numbers.append({"address": c["address"], "name": dest.get("name"),
+                                "properties": {p["key"]: p["value"] for p in dest.get("interactionProperties") or []}})
+    kind = "PROD" if "prod" in account.name.lower() else "TEST"
+    page = args.page or plan_name
+    drawing = visio_write.draw(doc, meta, numbers, kind, page)
+    template = Path(args.template)
+    if args.add_to:
+        base, out = Path(args.add_to), Path(args.out or args.add_to)
+    else:
+        base, out = template, Path(args.out) if args.out else Path("exports") / account.name / "visio" / f"{plan_name}.vsdx"
+    if not base.exists():
+        raise ConfigError(f"{base} not found")
+    visio_write.write(drawing, base, out, add_page=bool(args.add_to))
+    print(f"Drew '{plan_name}' ({len(doc['applets'])} applets, {len(drawing.links)} connectors) on page '{page}' of {out}")
+    if drawing.gaps:
+        print(f"\nNot in the drawing: {importer.count(len(drawing.gaps), 'item')} (the conventions do not hold them):")
+        for g in drawing.gaps:
+            print(f"  WARNING: {g}")
+    diffs = visio_write.round_trip(doc, out, page)
+    print(f"\nRead back as visio-import would: {importer.count(len(diffs), 'difference')} from the plan"
+          + (":" if diffs else ""))
+    for x in diffs:
+        print(f"  {x}")
+    print("\nThe layout is automatic: move the shapes as you like; connectors stay glued.")
+
+
 def cmd_har(args: argparse.Namespace) -> None:
     har_path = Path(args.file)
     if not har_path.exists():
@@ -868,6 +915,16 @@ def build_parser() -> argparse.ArgumentParser:
                    help="only the phone numbers of an existing plan: destinations' data sources and mapping")
     p.add_argument("--out", help="folder for the converted plan (default: exports/<account>/visio/<plan name>)")
     p.set_defaults(func=cmd_visio_import)
+
+    p = with_account(sub.add_parser("plan-to-visio", help="draw an Interaction Plan as a Visio page (read-only on VCC)"))
+    p.add_argument("plan", help="plan ID or name")
+    p.add_argument("--template", default="exports/Visio-Viessmann/VCC Interaction Plan FR.vsdx",
+                   help="a design .vsdx whose stencils, styles and legend the new file takes (its pages are left out)")
+    p.add_argument("--add-to", help="add the page to this existing .vsdx instead (refused if it has a page of that name)")
+    p.add_argument("--page", help="page name (default: the plan's name)")
+    p.add_argument("--out", help="file to write (default: exports/<account>/visio/<plan>.vsdx; with --add-to, that file)")
+    p.add_argument("--export", help="draw from this export folder instead of exporting the plan now")
+    p.set_defaults(func=cmd_plan_to_visio)
 
     p = sub.add_parser("har", help="sanitize a browser HAR recording and list its API calls (offline)")
     p.add_argument("file", help="HAR file, e.g. exports/HAR/architect.har")
