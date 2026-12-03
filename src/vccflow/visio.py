@@ -177,6 +177,59 @@ def read_pages(path: Path) -> list[Page]:
     return out
 
 
+@dataclass
+class Picture:
+    title: str  # the short text just above it ("" when none)
+    data: bytes
+    name: str  # file name in the .vsdx, e.g. image1.png
+    x: float
+    top: float
+    w: float
+    h: float
+
+
+def page_pictures(path: Path, page_name: str, reach: float = 2.0) -> list[Picture]:
+    """The pictures (images pasted on the page) of one page, top to bottom, each with the title above it: the
+    nearest short, one-line text without fill whose bottom is at most `reach` above the picture's top and
+    which lies over it (Viessmann's designs: "Service and SpareParts" and "Dispatching" over the IVR flows)."""
+    with zipfile.ZipFile(path) as z:
+        pages = ET.fromstring(z.read("visio/pages/pages.xml"))
+        rels = {r.get("Id"): r.get("Target") for r in ET.fromstring(z.read("visio/pages/_rels/pages.xml.rels"))}
+        page = next((pg for pg in pages.findall("v:Page", NS) if page_name in (pg.get("NameU"), pg.get("Name"))), None)
+        if page is None:
+            return []
+        part = rels[page.find("v:Rel", NS).get(REL_ID)]
+        xml = ET.fromstring(z.read("visio/pages/" + part))
+        rel_file = "visio/pages/_rels/" + part.rsplit("/", 1)[-1] + ".rels"
+        targets = ({r.get("Id"): r.get("Target") for r in ET.fromstring(z.read(rel_file))}
+                   if rel_file in z.namelist() else {})
+        texts, found = [], []
+        for s, el in _shapes(xml, _masters(z)):
+            data = el.find("v:ForeignData", NS)
+            rel = data.find("v:Rel", NS) if data is not None else None
+            if rel is not None and rel.get(REL_ID) in targets:
+                media = "visio/" + targets[rel.get(REL_ID)].replace("../", "")
+                if media in z.namelist():
+                    top = s.y - _num(el, "LocPinY", s.h / 2) + s.h
+                    found.append((s, top, media))
+            elif s.text and "\n" not in s.text and len(s.text) <= 60 and s.fill in (None, "#ffffff"):
+                texts.append(s)
+        out = []
+        for s, top, media in found:
+            left = s.x - s.w / 2
+            over = [t for t in texts if left - 0.5 <= t.x <= left + s.w + 0.5 and 0 <= (t.y - t.h / 2) - top <= reach]
+            title = min(over, key=lambda t: (t.y - t.h / 2) - top).text if over else ""
+            out.append(Picture(title, z.read(media), media.rsplit("/", 1)[-1], s.x, top, s.w, s.h))
+    # A picture beside a titled one, at about the same height, shares its title (one title over two images).
+    for p in out:
+        if not p.title:
+            near = [q for q in out if q.title and abs(q.top - p.top) <= 1.5
+                    and abs(q.x - p.x) - (q.w + p.w) / 2 <= reach]
+            if near:
+                p.title = min(near, key=lambda q: abs(q.x - p.x)).title
+    return sorted(out, key=lambda p: (-round(p.top, 1), p.x))
+
+
 def applet_name(text: str) -> str:
     """The applet name VCC takes for a shape's text: letters, digits and spaces only, at most NAME_MAX
     characters (a longer name is cut at the last whole word that fits)."""

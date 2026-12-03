@@ -713,6 +713,46 @@ def cmd_plan_to_visio(args: argparse.Namespace) -> None:
     print("\nThe layout is automatic: move the shapes as you like; connectors stay glued.")
 
 
+def cmd_uat_tests(args: argparse.Namespace) -> None:
+    """Excel UAT test sheet from a design page and its plan (read-only on VCC)."""
+    from vccflow import uat_tests
+    path = Path(args.file)
+    if not path.exists():
+        raise ConfigError(f"{path} not found")
+    doc = None
+    if args.export:
+        doc = json.loads((Path(args.export) / "plan.json").read_text(encoding="utf-8"))
+    elif args.account:
+        plan = args.plan
+        if not plan:
+            pages = [p for p in visio.read_pages(path) if p.name == args.page]
+            if not pages:
+                raise ConfigError(f"No page '{args.page}' in {path}")
+            plan = _design(args).plan_name
+        portal, api = _portal(args)
+        folder, _ = _export(portal, api, plan, None)
+        doc = json.loads((folder / "plan.json").read_text(encoding="utf-8"))
+    settings = uat_tests.load_settings([Path(x) for x in args.settings or []])
+    try:
+        src = uat_tests.load(path, args.page, doc, settings)
+    except ValueError as e:
+        raise ConfigError(str(e)) from e
+    name = (doc or src.design.doc)["plan"].get("name") or src.design.plan_name
+    out = Path(args.out) if args.out else Path("exports") / "uat" / f"{name} UAT TestSheet.xlsx"
+    builder = uat_tests.Builder(src)
+    builder.build()
+    r = uat_tests.write(builder, out)
+    print(f"Saved {out}: {r['cases']} test cases, {r['steps']} steps, from "
+          + (src.live or "the design only (no plan exported: the design's settings)"))
+    for sheet, n in r["sheets"].items():
+        print(f"  {sheet}: {n}")
+    print(f"Coverage: {r['connections']} connections and queue outcomes, "
+          + ("all covered or explained." if not r["uncovered"] else f"{len(r['uncovered'])} not covered:"))
+    for a, k in r["uncovered"]:
+        print(f"  WARNING: '{a}' {k}")
+    print(f"Open questions: {r['questions']}; IVR flow pictures: {r['pictures']}")
+
+
 def cmd_har(args: argparse.Namespace) -> None:
     har_path = Path(args.file)
     if not har_path.exists():
@@ -925,6 +965,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", help="file to write (default: exports/<account>/visio/<plan>.vsdx; with --add-to, that file)")
     p.add_argument("--export", help="draw from this export folder instead of exporting the plan now")
     p.set_defaults(func=cmd_plan_to_visio)
+
+    p = sub.add_parser("uat-tests", help="Excel UAT test sheet from a Visio design page and its plan "
+                                         "(read-only on VCC)")
+    p.add_argument("file", help="a .vsdx file")
+    p.add_argument("--page", required=True, help="the design page")
+    p.add_argument("--account", "-a", help="export the plan from this account first (read-only); without it and "
+                                           "--export, the design's own settings are used")
+    p.add_argument("--plan", help="the plan's name in the account (default: the design's plan name)")
+    p.add_argument("--export", help="use this export folder (export-plan) instead of exporting now")
+    p.add_argument("--settings", action="append", help="settings file (TOML): texts not in the design, answers to "
+                                                       "questions, test system access; may be repeated")
+    p.add_argument("--out", help="the .xlsx to write (default: exports/uat/<plan> UAT TestSheet.xlsx)")
+    p.set_defaults(func=cmd_uat_tests)
 
     p = sub.add_parser("har", help="sanitize a browser HAR recording and list its API calls (offline)")
     p.add_argument("file", help="HAR file, e.g. exports/HAR/architect.har")
