@@ -231,3 +231,12 @@ def test_form_values_keep_account_specific_options_by_their_text():
     assert extract_form_values(html) == {"datagrid$ctl02$ddDialledNbr": "1012 - Shipment Validation",
                                          "Acd.PostUnexpectedPresenceStateGuid": "Away", "Id": "Queue A",
                                          "Mode": "Sequential"}
+
+
+def test_a_non_breaking_space_in_a_data_source_value_is_a_problem():
+    target = plan()
+    target["applets"].append({"name": "SDS", "kind": "Set Data Source", "type": "SetDataSource", "next": {},
+                              "settings": {"DataSources": [{"Key": "Q", "Value": "Queue FR Service HeatPump\xa0Voice"}]}})
+    report = compare_docs(plan(), target)
+    assert report["problems"] == ["target: 'SDS' DataSources[0].Value 'Queue FR Service HeatPump[NBSP]Voice' contains "
+                                  "a non-breaking space"]

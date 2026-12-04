@@ -56,7 +56,8 @@ def test_the_header_names_the_plan_and_gives_its_data_sources():
     assert design.plan_name == "FR Hotline Voice" and design.properties == {"RoutingCountry": "FR"}
     assert any("InputChannel has a value per team" in n and "information only" in n for n in design.notes)
     assert any("outbound CLID of the plan: the design says 'Customer CLID'" in t for t in design.todo)
-    assert design.doc["plan"] == {"name": "FR Hotline Voice", "initialApplet": "Set Audio Path"}
+    assert design.doc["plan"] == {"name": "FR Hotline Voice", "initialApplet": "Set Audio Path",
+                                  "reportingGroupName": "FR Hotline Voice"}
 
 
 def test_phone_numbers_take_their_account_from_the_column_they_are_in():
@@ -637,3 +638,82 @@ def test_a_plan_is_deleted_as_vcc_admin_does_archived_and_renamed():
     api = FakeApi()
     admin(api).archive_plan({"id": "p1", "name": "Test POC 2"}, now=datetime(2026, 11, 30, 14, 43))
     assert api.calls[-1] == ("PATCH", "interaction-plan/plans/p1", {"archived": True, "name": "Test POC 22026-11-30-02-43"})
+
+
+def test_unconnected_applet_shapes_are_a_stencil_and_not_part_of_the_plan():
+    d = Drawing()
+    a = d.applet("SetDataSource", "Set Audio Path", 0, 0, "Data Source | Value\nX | 1")
+    b = d.applet("SetDataSource", "Set Team", 0, -5, "Data Source | Value\nTeam | 2")
+    d.link(a, b)
+    d.applet("ACD", "ACD", 30, 0)  # the stencil beside the flow
+    d.applet("Menu", "Menu", 30, -3)
+    design = d.design()
+    assert [x["name"] for x in design.doc["applets"]] == ["Set Audio Path", "Set Team"]
+    assert design.doc["plan"]["initialApplet"] == "Set Audio Path"
+    assert any("stencil or legend" in n and "ACD, Menu" in n for n in design.notes)
+
+
+def test_a_data_sources_box_without_the_value_header_is_read():
+    d = Drawing()
+    a = d.applet("SetDataSource", "Set Transfer Parameters", 0, 0,
+                 "Data Sources\nRoutingCountry | FR\nQueueNameForOmni | Queue FR Service Gas Voice")
+    d.link(a, d.applet("SetDataSource", "Set Next", 0, -5, "Data Source | Value\nX | 1"))
+    sds = by_name(d.design())["Set Transfer Parameters"]["settings"]["DataSources"]
+    assert sds == [{"Key": "RoutingCountry", "Value": "FR"},
+                   {"Key": "QueueNameForOmni", "Value": "Queue FR Service Gas Voice"}]
+
+
+def test_a_transfer_plan_takes_its_reporting_group_from_the_routing_country_it_sets():
+    d = Drawing()
+    a = d.applet("SetDataSource", "Set Transfer Parameters", 0, 0, "Data Sources\nRoutingCountry | FR\nTeam | FR Service")
+    d.link(a, d.applet("SetDataSource", "Set Next", 0, -5, "Data Source | Value\nX | 1"))
+    assert d.design().reporting_group == "FR Hotline Voice"
+
+
+def test_with_a_second_way_in_the_start_reaching_most_applets_is_the_initial_applet():
+    d = Drawing()
+    a = d.applet("SetDataSource", "Set Audio Path", 0, 0, "Data Source | Value\nX | 1")
+    b = d.applet("SetDataSource", "Set Team", 0, -5, "Data Source | Value\nTeam | 2")
+    c = d.applet("SetDataSource", "Set Queue", 0, -10, "Data Source | Value\nQ | 3")
+    t = d.applet("SetDataSource", "Check for Transfer", 10, -5, "Data Source | Value\nY | 4")
+    d.link(a, b), d.link(b, c), d.link(t, c)
+    design = d.design()
+    assert design.doc["plan"]["initialApplet"] == "Set Audio Path"
+    assert any("reaches the most applets (3)" in n for n in design.notes)
+
+
+def test_a_data_source_in_brackets_in_the_header_is_read():
+    d = Drawing()
+    d.add("FRANCE Hotline Voice\nDataSource in Interaction Plan:\nInputChannel = FR_ServicePartnerhotline "
+          "(RoutingCountry = FR)\nInteraction Plan = FR Hotline Voice", 100, 100, None, 6, 6)
+    d.applet("SetDataSource", "Set Audio Path", 0, 0, "Data Source | Value\nzANN Path | $(RoutingCountry)/FR/")
+    design = d.design()
+    assert design.properties == {"RoutingCountry": "FR", "InputChannel": "FR_ServicePartnerhotline"}
+    assert design.reporting_group == "FR Hotline Voice"
+
+
+def test_a_non_breaking_space_in_the_design_is_warned_about():
+    d = Drawing()
+    a = d.applet("SetDataSource", "Set Transfer Parameters", 0, 0,
+                 "Data Sources\nQueueNameForOmni | Queue FR Service HeatPump Voice")
+    d.link(a, d.applet("SetDataSource", "Set Next", 0, -5, "Data Source | Value\nX | 1"))
+    box = next(s for s in d.shapes.values() if "HeatPump" in s.text)
+    box.odd = ["QueueNameForOmni | Queue FR Service HeatPump\xa0Voice"]  # as visio.read_pages finds it
+    design = d.design()
+    assert [t for t in design.todo if "ordinary space" in t] == [
+        "'Set Transfer Parameters', its box: 'Queue FR Service HeatPump[NBSP]Voice' contains a non-breaking space: "
+        "read as an ordinary space; correct the design and check the same text in VCC"]
+    sds = by_name(design)["Set Transfer Parameters"]["settings"]["DataSources"]
+    assert sds == [{"Key": "QueueNameForOmni", "Value": "Queue FR Service HeatPump Voice"}]
+
+
+def test_odd_characters_are_found_except_line_breaks_in_data_connectors():
+    from vccflow import textcheck
+    doc = {"plan": {"name": "P"}, "applets": [
+        {"name": "Set\u200bX", "kind": "Set Data Source", "settings": {"DataSources": [{"Key": "A\tB", "Value": "1"}]}},
+        {"name": "DC", "kind": "Data Connector",
+         "settings": {"ApiInteractionDefinition": "SELECT Id\n\tFROM Case", "Url": "x\xa0y"}}]}
+    assert textcheck.plan_warnings(doc) == [
+        ("Set\u200bX", "the applet name 'Set[ZERO-WIDTH SPACE]X' contains a zero-width space"),
+        ("Set\u200bX", "DataSources[0].Key 'A[TAB]B' contains a tab"),
+        ("DC", "Url contains a non-breaking space (value not shown)")]

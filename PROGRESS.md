@@ -2,9 +2,17 @@
 
 Goals and background: [CONTEXT.md](CONTEXT.md). Setup and usage: [README.md](README.md).
 
-## Resume here (end of 2026-12-03; committed)
+## Resume here (2026-12-05; committed)
 
-**Next:** the user reviews the FR UAT sheet. Open with the customer: the French holiday list, the requirements of CORE Function: Interview for Callback (no target plan yet), the VA credentials (expected 2026-12-04: then the VA tests can run). Possibly: UAT sheets for the other designs with `uat-tests` (a settings file per design for the texts CORE plans play and the answers to questions).
+**Next:** rerun the live scan for odd characters (the Viessmann-test portal session expired during it: export the BE/CH/FR/LU/NL/UK hotline plans and look at the WARNINGs). The user decides on a "Start" shape to mark the initial applet (proposed: an oval "Start" with a connector to the first applet; the longest-reach rule stays as fallback). Possibly: regenerate the FR UAT sheet (callback menu tests; VA and Interview for Callback answered). Open with the customer: the French holiday list.
+
+**Session 2026-12-04/05:** FR design vs Viessmann-test compared: FR Hotline Voice and the 9 FR Transfer plans match (only differences a drawing cannot hold). Interview for Callback is replaced by Set Callback Case Priority -> Menu IVR for Callback Request Subject (keys 1-5, No Input) -> Set Case Subject ... -> CORE Function: Create Callback Case; the VA has its real credentials in Viessmann-test. The user removed non-breaking spaces in the HeatPump and Solar PV transfer plans (design and VCC). vccflow changes (451 tests pass):
+- Visio pages are named by their tab (Name), not NameU (the name a copied page was created with, "... (2)").
+- Unconnected applet shapes are a stencil or legend and are left out (noted).
+- "Data Sources" boxes are read like "Data Source | Value"; "(RoutingCountry = FR)" inside a header line is a data source.
+- Reporting group of a page without header: "<RoutingCountry> Hotline Voice" from the RoutingCountry its applets set (user: all FR transfer plans are in "FR Hotline Voice"); the design's plan.json carries reportingGroupName.
+- Several applets without incoming connector (a second way in): the one reaching the most applets is the initial applet (user agreed).
+- `textcheck.py`: non-breaking, zero-width and other odd spaces, tabs and newlines (allowed in Data Connectors) in names and settings: WARNING on export/copy, PROBLEM in compare, design warnings for names and values the plan uses (the designs have many: FR queue names, BE/CH/LU/NL/UK queue names, some applet names).
 
 **Session 2026-12-03 (committed):** `vccflow uat-tests` (module `uat_tests.py`, tests `test_uat_tests.py`; 443 tests pass): Excel UAT test sheets from any design page and its plan (see README). FR done: `exports/Tests-Viessmann/Vonage_SCV FR UAT TestSheet.xlsx` (69 test cases, 118 connections covered or explained) with `exports/Tests-Viessmann/Viessmann.uat.toml` + `FR Hotline Voice.uat.toml` (CORE recording text for Dispatching only, Busy text, the user's answers). Answers (user, 2026-12-03): "one repeat" = Number of Replays 2 = played 2 times in total; Thursday back to 12:00; holidays list and Interview for Callback still open; VA credentials expected 2026-12-04; Busy file AnnouncerSparePartsBusy.wav expected; Service/SpareParts 24/7; keys without connection are ignored; the last queue announcement repeats after the music duration. Ran offline on the CH and BE designs too (BE: 207 test cases, all covered). openpyxl added to the dependencies and installed in both user Pythons (3.15, 3.12). `visio.page_pictures` reads a page's pictures with their titles.
 

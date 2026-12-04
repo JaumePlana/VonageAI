@@ -17,7 +17,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Iterator
 
-from vccflow import export, importer
+from vccflow import export, importer, textcheck
 from vccflow.portal import ACD_LABELS, PortalClient, skill_description
 
 # Settings whose values may hold credentials: report that they differ, not their values.
@@ -285,6 +285,11 @@ def compare_docs(source: dict, target: dict) -> dict:
                 detail = f"selects configuration {selected}, which is empty (no applet, alternative text or announcement)"
                 report["problems"].append(Finding(f"{side}: '{a['name']}' {detail}", a["name"], a.get("kind"),
                                                   f"{side}: {detail}"))
+        kinds = {a["name"]: a.get("kind") for a in doc["applets"]}
+        for applet, warning in textcheck.plan_warnings(doc):
+            detail = f"{side}: {warning}: {textcheck.ADVICE}"
+            report["problems"].append(Finding(f"{side}: '{applet}' {warning}" if applet else f"{side}: {warning}",
+                                              applet, kinds.get(applet), detail))
     return report
 
 

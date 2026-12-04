@@ -982,7 +982,7 @@ def write(d: Drawing, base: Path, out: Path, add_page: bool = False) -> None:
         parts = {n: z.read(n) for n in z.namelist()}
         rect_id, rect_part, conn_id, conn_part = _masters(z)
     pages = ET.fromstring(parts["visio/pages/pages.xml"])
-    names = [p.get("NameU") or p.get("Name") for p in pages.findall("v:Page", visio.NS)]
+    names = [n for p in pages.findall("v:Page", visio.NS) for n in (p.get("Name"), p.get("NameU")) if n]
     if add_page and d.page in names:
         raise ValueError(f"{base} already has a page named '{d.page}'")
     pages_xml = parts["visio/pages/pages.xml"].decode("utf-8")

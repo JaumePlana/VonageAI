@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from datetime import date
 
-from vccflow import export
+from vccflow import export, textcheck
 from vccflow.visio import Applet, Page, Shape, applet_name, loose_boxes
 
 COUNTRY_TIMEZONES = {"FR": "Europe/Paris", "BE": "Europe/Brussels", "LU": "Europe/Luxembourg",
@@ -73,7 +73,7 @@ DC_UPDATE_DEFAULTS = {
 VA_DEFAULTS = {"VonageStudioRegion": "", "InteractionType": "Call", "VaiResultParameterName": "VIRTUAL_AGENT_RESULT"}
 
 ROW_SEPARATOR = re.compile(r"\s+\|\s*|\s*\|\s+")  # "Key | Value"; "VoiceCall|Id" has no spaces: a name
-TABLE_HEADER = re.compile(r"^data ?source\s*\|\s*value$", re.I)
+TABLE_HEADER = re.compile(r"^data ?source(\s*\|\s*value|s)$", re.I)  # "Data Source | Value" or "Data Sources"
 PROPERTY_LINE = re.compile(r"^([^=|]+?)\s+[=|]\s+(.+)$")
 DATA_SOURCE = re.compile(r"^\$\(([^()]+)\)$")
 GROUP_TEXT = re.compile(r"^(.+?)\s*\((\d+)\)$")
@@ -162,13 +162,18 @@ def read_header(boxes: list[Shape], page_name: str) -> tuple[str, dict[str, str]
             # Information for the reader, set elsewhere (user, 2026-11-30: InputChannel is set by Salesforce).
             notes.append(f"data source {key} has a value per team ({value}): information only, not set")
         else:
-            props[key] = value
+            # "InputChannel = FR_ServicePartnerhotline (RoutingCountry = FR)": a data source given in brackets
+            for k, v in re.findall(r"\(\s*([A-Za-z_][\w ]*?)\s*=\s*([^()]+?)\s*\)", value):
+                props.setdefault(_clean(k), _clean(v))
+            props[key] = _clean(re.sub(r"\(\s*[A-Za-z_][\w ]*?\s*=\s*[^()]+?\s*\)", "", value)) or value
     return name, props, todo, notes
 
 
-def reporting_group(page: Page, design: Design) -> str | None:
+def reporting_group(page: Page, design: Design, applets: list[dict] = ()) -> str | None:
     """The plan's reporting group: a line "Reporting Group: X" (or "= X") anywhere on the page; else, by default,
-    "<RoutingCountry> Hotline Voice" (user, 2026-12-01; as the live BE, LU and NL plans)."""
+    "<RoutingCountry> Hotline Voice" (user, 2026-12-01; as the live BE, LU and NL plans). Without a header, the
+    RoutingCountry an applet sets to a fixed value counts (the transfer plans' "Set Transfer Parameters";
+    user, 2026-12-04: all French transfer plans are in "FR Hotline Voice")."""
     for s in page.shapes.values():
         for line in _lines(s.text):
             m = re.match(r"^Reporting Group\s*[:=|]\s*(.+)$", line, re.I)
@@ -176,6 +181,11 @@ def reporting_group(page: Page, design: Design) -> str | None:
                 design.notes.append(f"reporting group of the plan: '{_clean(m.group(1))}', from the design")
                 return _clean(m.group(1))
     country = design.properties.get("RoutingCountry")
+    if not country:
+        set_to = {d.get("Value") for a in applets if a.get("type") == "SetDataSource"
+                  for d in a["settings"].get("DataSources", []) if d.get("Key") == "RoutingCountry"}
+        if len(set_to) == 1 and "$(" not in (only := next(iter(set_to))) and only:
+            country = only
     if not country:
         design.todo.append("reporting group of the plan: not in the design, and no RoutingCountry to name it after")
         return None
@@ -1128,11 +1138,59 @@ KINDS = {"SetDataSource": "Set Data Source", "DataAnnouncer": "Announcer", "Menu
          "DigitStringCollection": "Collect Input"}
 
 
+def odd_text_warnings(page: Page, applets: list[Applet], design: Design) -> None:
+    """A warning for every name or value the plan uses that the design writes with a character that only looks
+    like a space (non-breaking space, tab, zero-width space...) inside it. The conversion reads it as an ordinary
+    space, but the same text copied from the design into VCC keeps it, and VCC then does not find the name or
+    value (user, 2026-12-05). Such characters at the ends of a line or next to "|", "=" or ":" are layout, and
+    texts that are spoken or only read (notes, announcements) do not matter: neither is warned about."""
+    used = {a.name for a in applets}
+    for e in design.doc.get("applets", []):
+        used.add(e["name"])
+        used.update(v for _, v in textcheck._strings(e.get("settings"), "") if len(v) <= SHORT_VALUE)
+    for n in design.numbers:
+        used.update(str(v) for v in (n.get("properties") or {}).values())
+    used.update(design.properties.values())
+    owner = {}
+    for a in applets:
+        owner[a.shape.id] = f"'{a.name}'"
+        for box in a.boxes:
+            owner.setdefault(box.id, f"'{a.name}', its box")
+    for shape in page.shapes.values():
+        for line in shape.odd:
+            parts = [x.strip(SPACES) for x in re.split(r"\s*(?:\||=|-->|:)\s*", line)]
+            bad = [x for x in parts if textcheck.odd_characters(x) and re.sub(r"\s+", " ", x) in used]
+            if not bad:
+                continue
+            where = owner.get(shape.id) or f"box '{_lines(shape.text)[0][:40] if shape.text else ''}'"
+            for x in bad:
+                design.todo.append(f"{where}: {textcheck.visible(x)!r} contains {', '.join(textcheck.odd_characters(x))}"
+                                   f": read as an ordinary space; correct the design and check the same text in VCC")
+
+
+SHORT_VALUE = 80  # names and values; longer settings are spoken or code
+SPACES = " " + "".join(textcheck.ODD)
+
+
+def drop_stencil(applets: list[Applet]) -> tuple[list[Applet], list[str]]:
+    """The applets without the stencil or legend shapes designers keep on the page: applet shapes no connector
+    leaves or reaches. A page whose applets are all unconnected (a one-applet plan) keeps them."""
+    reached = {t for a in applets for _, t in a.next}
+    connected = [a for a in applets if a.next or a.name in reached]
+    if not connected:
+        return applets, []
+    return connected, [a.name for a in applets if a not in connected]
+
+
 def convert(page: Page, applets: list[Applet], read_notes: list[str] | None = None) -> Design:
     """The plan a design page describes, for import-plan; see Design."""
+    applets, stencil = drop_stencil(applets)
     boxes = loose_boxes(page, applets)
     name, props, todo, notes = read_header(boxes, page.name)
     design = Design(page.name, name, props, {}, todo=todo, notes=[*(read_notes or []), *notes])
+    if stencil:
+        design.notes.append(f"{len(stencil)} applet shapes without any connector are a stencil or legend and are "
+                            f"not part of the plan: {', '.join(stencil)}")
     design.numbers = read_numbers(boxes)
     design.skills = read_list(boxes, "List of Skills")
     groups = {}
@@ -1169,19 +1227,39 @@ def convert(page: Page, applets: list[Applet], read_notes: list[str] | None = No
                            "music and sets its duration")
         design.todo.append(f"{len(acds)} ACDs keep VCC's default ringing tone: no Ringing_<RoutingCountry>.wav in the "
                            "media folder; upload the country's ringing tone in the portal")
-    design.reporting_group = reporting_group(page, design)
+    design.reporting_group = reporting_group(page, design, out)
     # The initial applet: the one no connector leads to.
     # (the drawn connectors count: an applet type without converter keeps its connections on the page)
     targets = {t for e in out for t in e["next"].values()} | {t for x in applets for _, t in x.next}
     starts = [e["name"] for e in out if e["name"] not in targets]
     initial = starts[0] if len(starts) == 1 else None
+    if len(starts) > 1:  # a second way in (a transfer back into the plan): the start that reaches the most applets
+        graph = {e["name"]: set(e["next"].values()) for e in out}
+        for x in applets:
+            graph.setdefault(x.name, set()).update(t for _, t in x.next)
+
+        def reach(name: str) -> int:
+            seen, todo = set(), [name]
+            while todo:
+                if (n := todo.pop()) not in seen:
+                    seen.add(n)
+                    todo += graph.get(n, ())
+            return len(seen)
+
+        sizes = sorted(((reach(n), n) for n in starts), reverse=True)
+        if sizes[0][0] > sizes[1][0]:
+            initial = sizes[0][1]
+            design.notes.append(f"initial applet: '{initial}', which reaches the most applets ({sizes[0][0]}); also no "
+                                f"connector leads to {', '.join(repr(n) for _, n in sizes[1:])}")
     if initial is None:
         design.todo.append(f"initial applet: {len(starts)} applets have no connector leading to them "
                            f"({', '.join(starts[:5])}): set it in the portal")
     design.doc = {"format": export.FORMAT, "source": {"visio": page.name},
-                  "plan": {"name": name, "initialApplet": initial}, "applets": out,
+                  "plan": {"name": name, "initialApplet": initial, "reportingGroupName": design.reporting_group},
+                  "applets": out,
                   "requires": {"schedules": ctx.schedules, "groups": design.groups}}
     _check_data_sources(design, ctx.va_mappings)
+    odd_text_warnings(page, applets, design)
     return design
 
 

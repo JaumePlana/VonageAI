@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+from vccflow import textcheck
+
 NS = {"v": "http://schemas.microsoft.com/office/visio/2012/main",
       "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships"}
 REL_ID = "{%s}id" % NS["r"]
@@ -73,6 +75,7 @@ class Shape:
     y: float
     w: float
     h: float
+    odd: list[str] = field(default_factory=list)  # its lines holding odd characters, as written (textcheck)
 
 
 @dataclass
@@ -88,7 +91,7 @@ class Applet:
 
 @dataclass
 class Page:
-    name: str
+    name: str  # as the tab shows it (Name; NameU keeps the name the page was created with)
     shapes: dict[str, Shape]
     connectors: list[tuple[str | None, str | None, str]]  # (from shape id, to shape id, label)
     connector_ends: list[tuple[float, float] | None] = field(default_factory=list)  # where each one ends
@@ -101,6 +104,16 @@ def _text(shape: ET.Element) -> str:
         return ""
     lines = (re.sub(r"\s+", " ", line).strip() for line in "".join(t.itertext()).splitlines())
     return "\n".join(line for line in lines if line)
+
+
+def _odd_lines(shape: ET.Element) -> list[str]:
+    """The lines of the shape's text holding characters that only look like spaces (a non-breaking space, a tab,
+    a zero-width space...), as written; _text reads them as ordinary spaces."""
+    t = shape.find("v:Text", NS)
+    if t is None:
+        return []
+    lines = (line.strip(" ") for line in "".join(t.itertext()).splitlines())  # Enter and Shift+Enter end a line
+    return [line for line in lines if textcheck.odd_characters(line)]
 
 
 def _cell(shape: ET.Element, name: str) -> str | None:
@@ -144,7 +157,7 @@ def _shapes(parent: ET.Element, masters: dict, dx: float = 0.0, dy: float = 0.0)
         m_fill, m_w, m_h = masters.get(s.get("Master"), (None, 0.0, 0.0))
         w, h = _num(s, "Width") or m_w, _num(s, "Height") or m_h
         fill = _cell(s, "FillForegnd") or m_fill
-        yield Shape(s.get("ID"), _text(s), fill.lower() if fill else None, x, y, w, h), s
+        yield Shape(s.get("ID"), _text(s), fill.lower() if fill else None, x, y, w, h, _odd_lines(s)), s
         yield from _shapes(s, masters, x - _num(s, "LocPinX"), y - _num(s, "LocPinY"))
 
 
@@ -173,7 +186,7 @@ def read_pages(path: Path) -> list[Page]:
                 end_points.append((float(x), float(y)) if x is not None and y is not None else None)
             for cid in ends:  # a connector is not a shape of the design
                 shapes.pop(cid, None)
-            out.append(Page(pg.get("NameU") or pg.get("Name"), shapes, connectors, end_points))
+            out.append(Page(pg.get("Name") or pg.get("NameU"), shapes, connectors, end_points))
     return out
 
 

@@ -9,7 +9,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from vccflow import compare, export, har, importer, manager, poc, visio, visio_plan
+from vccflow import compare, export, har, importer, manager, poc, textcheck, visio, visio_plan
 from vccflow.auth import AuthError, TokenProvider
 from vccflow.config import ConfigError, MissingPortalAccount, list_account_names, load_account
 from vccflow.ipm import IpmClient, IpmError
@@ -272,6 +272,8 @@ def _export(portal: PortalClient, api: ManagerClient | None, plan: str, out: str
               f"{', '.join(doc['requires']['dataSourcesNeeded'])}")
     if any(a.get("type") == "DataRetriever" for a in doc["applets"]):
         print("NOTE: Data Connector definitions are exported as-is and may contain credentials. Keep exports private.")
+    for applet, warning in textcheck.plan_warnings(doc):
+        print(f"WARNING: {f'{applet!r}: ' if applet else ''}{warning}: {textcheck.ADVICE}")
     return folder, plan_id
 
 
