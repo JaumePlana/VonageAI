@@ -2120,7 +2120,9 @@ def write(b: Builder, out: Path) -> dict:
 
     # --- Design Coverage
     covered = b.covered()
-    order = [s for s in b.order]
+    # Transfers are the last tests, just before the technical failures (user, 2026-12-05).
+    order = [s for s in b.order if not s.startswith("TransferTo_") and s != "Technical_Failures"] + [
+        s for s in b.order if s.startswith("TransferTo_")] + [s for s in b.order if s == "Technical_Failures"]
     cv = wb.create_sheet("Design Coverage")
     header(cv, ["Applet", "Type", "Connection / outcome", "Goes to", "Covered by", "Note"], [44, 16, 30, 44, 60, 60])
     labels = {"answered": "agent answers", "noanswer": "agent does not answer", "waiting": "caller waits (no agent)",
