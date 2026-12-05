@@ -692,21 +692,6 @@ def test_a_data_source_in_brackets_in_the_header_is_read():
     assert design.reporting_group == "FR Hotline Voice"
 
 
-def test_a_non_breaking_space_in_the_design_is_warned_about():
-    d = Drawing()
-    a = d.applet("SetDataSource", "Set Transfer Parameters", 0, 0,
-                 "Data Sources\nQueueNameForOmni | Queue FR Service HeatPump Voice")
-    d.link(a, d.applet("SetDataSource", "Set Next", 0, -5, "Data Source | Value\nX | 1"))
-    box = next(s for s in d.shapes.values() if "HeatPump" in s.text)
-    box.odd = ["QueueNameForOmni | Queue FR Service HeatPump\xa0Voice"]  # as visio.read_pages finds it
-    design = d.design()
-    assert [t for t in design.todo if "ordinary space" in t] == [
-        "'Set Transfer Parameters', its box: 'Queue FR Service HeatPump[NBSP]Voice' contains a non-breaking space: "
-        "read as an ordinary space; correct the design and check the same text in VCC"]
-    sds = by_name(design)["Set Transfer Parameters"]["settings"]["DataSources"]
-    assert sds == [{"Key": "QueueNameForOmni", "Value": "Queue FR Service HeatPump Voice"}]
-
-
 def test_odd_characters_are_found_except_line_breaks_in_data_connectors():
     from vccflow import textcheck
     doc = {"plan": {"name": "P"}, "applets": [
@@ -717,3 +702,28 @@ def test_odd_characters_are_found_except_line_breaks_in_data_connectors():
         ("Set\u200bX", "the applet name 'Set[ZERO-WIDTH SPACE]X' contains a zero-width space"),
         ("Set\u200bX", "DataSources[0].Key 'A[TAB]B' contains a tab"),
         ("DC", "Url contains a non-breaking space (value not shown)")]
+
+
+def test_a_start_shape_marks_the_initial_applet_whatever_its_colour():
+    d = Drawing()
+    start = d.add("Start", -10, 0, "#9dbb61", 1.5, 0.9)  # the Data Connector colour
+    other = d.add("Start (Transfer)", 10, -5, None, 1.5, 0.9)
+    a = d.applet("SetDataSource", "Set Audio Path", 0, 0, "Data Source | Value\nX | 1")
+    b = d.applet("SetDataSource", "Set Team", 0, -5, "Data Source | Value\nTeam | 2")
+    t = d.applet("SetDataSource", "Check Queuename for Transfer", 10, -10, "Data Source | Value\nY | 3")
+    d.link(start, a), d.link(other, t), d.link(a, b), d.link(t, b)
+    design = d.design()
+    assert [x["name"] for x in design.doc["applets"]] == ["Set Audio Path", "Set Team", "Check Queuename for Transfer"]
+    assert design.doc["plan"]["initialApplet"] == "Set Audio Path"
+    assert "initial applet: 'Set Audio Path', marked by the Start shape" in design.notes
+    assert "other ways in, marked by Start shapes: 'Check Queuename for Transfer' (Start (Transfer))" in design.notes
+    assert not any("initial applet" in x for x in design.todo)
+
+
+def test_an_applet_only_a_start_shape_leads_to_is_not_a_stencil():
+    d = Drawing()
+    d.link(d.add("Start", -10, 0, None, 1.5, 0.9), d.applet("SetDataSource", "Only", 0, 0, "Data Source | Value\nX | 1"))
+    d.applet("ACD", "ACD", 30, 0)
+    design = d.design()
+    assert [x["name"] for x in design.doc["applets"]] == ["Only"]
+    assert design.doc["plan"]["initialApplet"] == "Only"

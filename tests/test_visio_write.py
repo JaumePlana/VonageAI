@@ -120,6 +120,9 @@ def test_a_plan_drawn_reads_back_the_same(tmp_path):
     assert design.numbers == [{"address": "33387291981", "label": "XX Service Voice", "account": "test",
                                "properties": {"Team": "Service"}}]
     assert any("outbound CLID of the plan: the design says 'Customer CLID'" in t for t in design.todo)
+    # The Start shape marks the initial applet.
+    assert design.doc["plan"]["initialApplet"] == PLAN["plan"]["initialApplet"]
+    assert f"initial applet: '{PLAN['plan']['initialApplet']}', marked by the Start shape" in design.notes
 
 
 def test_a_page_is_added_to_an_existing_file_and_a_taken_name_refused(tmp_path):

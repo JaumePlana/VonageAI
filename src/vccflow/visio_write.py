@@ -50,6 +50,7 @@ MONTH_ABBR = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oc
 
 APPLET_W, APPLET_H = 1.9, 1.9  # squares, diamonds alike (user, 2026-12-01); names wrap inside
 GAP_X, GAP_Y, BOX_GAP = 0.9, 1.4, 0.05
+START_W, START_H, START_FILL = 1.5, 0.8, "#ffffff"  # the Start shape: a white pill (visio.START_TEXT)
 CHAR_W, LINE_H = 0.075, 0.17  # inches per character and per line at the boxes' font size
 
 
@@ -62,7 +63,7 @@ class Box:
     w: float = 0.0
     h: float = 0.0
     id: int = 0
-    role: str = "box"  # applet, box, marker, frame, title, text, sample
+    role: str = "box"  # applet, box, marker, frame, title, text, sample, start
     bus: float = 0.0  # an applet: the level its connectors run along, in the gap below its row
     diamond: bool = False  # drawn as a diamond (Data Routers, user 2026-12-01)
 
@@ -617,7 +618,10 @@ def _layers(doc: dict) -> list[list[str]]:
 
 def _layout(d: Drawing, doc: dict, blocks: dict[str, dict], by_name: dict[str, dict]) -> None:
     layers = _layers(doc)
-    y = 0.0  # top of the current layer (y grows downwards here; flipped when writing)
+    initial = doc["plan"].get("initialApplet")
+    initial = initial if initial in blocks else None
+    # The Start shape marking the initial applet gets a row of its own above the flow (user, 2026-12-05).
+    y = START_H + GAP_Y * 0.6 if initial else 0.0  # top of the current layer (y grows downwards; flipped on writing)
     shapes: dict[str, Box] = {}
     placed = []
     for layer in layers:
@@ -657,6 +661,10 @@ def _layout(d: Drawing, doc: dict, blocks: dict[str, dict], by_name: dict[str, d
             shapes[n].bus = y + layer_h + 0.25 + (k % 6) * 0.15
         y += layer_h + GAP_Y
     d.height = y
+    if initial:
+        a = shapes[initial]
+        start = d.add(Box("Start", START_FILL, a.x, START_H / 2, START_W, START_H, role="start"))
+        d.links.append((start.id, a.id, ""))
     for n in placed:
         b = blocks[n]
         a = b["applet"]
@@ -856,6 +864,8 @@ def _shape_xml(b: Box, page_h: float) -> str:
         xml += f"<Cell N='FillForegnd' V='{b.fill.upper()}'/><Cell N='FillPattern' V='1'/>"
     else:
         xml += "<Cell N='FillPattern' V='0'/>"
+    if b.role == "start":
+        xml += _cell("Rounding", h / 2)  # a pill: the flowchart terminator
     if b.role in ("title", "text"):
         xml += "<Cell N='LinePattern' V='0'/>"
     else:
@@ -864,10 +874,10 @@ def _shape_xml(b: Box, page_h: float) -> str:
     colour = "#FFFFFF" if b.fill in DARK else "#000000"
     size = {"title": 0.3333, "frame": 0.1944, "marker": 0.1111}.get(b.role, 0.1389 if b.role in ("applet", "sample")
                                                                      else 0.1111)
-    bold = 1 if b.role in ("title", "frame", "applet") else 0
+    bold = 1 if b.role in ("title", "frame", "applet", "start") else 0
     xml += (f"<Section N='Character'><Row IX='0'><Cell N='Color' V='{colour}'/><Cell N='Size' V='{size}'/>"
             f"<Cell N='Style' V='{bold}'/></Row></Section>")
-    centre = b.role in ("applet", "sample", "marker", "title")
+    centre = b.role in ("applet", "sample", "marker", "title", "start")
     xml += f"<Section N='Paragraph'><Row IX='0'><Cell N='HorzAlign' V='{1 if centre else 0}'/></Row></Section>"
     xml += ("<Section N='Connection'>" + "".join(
         f"<Row T='Connection' IX='{i}'>" + _cell("X", px * w, f"Width*{px}") + _cell("Y", py * h, f"Height*{py}") + "</Row>"

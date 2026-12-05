@@ -59,8 +59,13 @@ def _is_empty(v: Any) -> bool:
 
 
 def _norm(v: Any) -> str:
-    """Scalar as text: the portal returns 10 or "10" for the same setting, and CRLF or LF."""
-    return str(v).replace("\r\n", "\n").strip()
+    """Scalar as text: the portal returns 10 or "10" for the same setting, and CRLF or LF. Characters that only
+    look like a space count as one: a design (Visio) holds them where nobody typed them (user, 2026-12-05); in
+    VCC they are reported as problems (textcheck), not as differences."""
+    return SPACE_LIKE.sub(" ", str(v).replace("\r\n", "\n")).strip()
+
+
+SPACE_LIKE = re.compile("[" + "".join(c for c in textcheck.ODD if c not in textcheck.LINE_BREAKS) + "]")
 
 
 def _diff(a: Any, b: Any, path: str = "") -> Iterator[tuple[str, Any, Any]]:

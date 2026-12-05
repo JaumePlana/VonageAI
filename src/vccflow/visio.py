@@ -19,8 +19,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from vccflow import textcheck
-
 NS = {"v": "http://schemas.microsoft.com/office/visio/2012/main",
       "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships"}
 REL_ID = "{%s}id" % NS["r"]
@@ -75,7 +73,6 @@ class Shape:
     y: float
     w: float
     h: float
-    odd: list[str] = field(default_factory=list)  # its lines holding odd characters, as written (textcheck)
 
 
 @dataclass
@@ -87,6 +84,7 @@ class Applet:
     details: list[str] = field(default_factory=list)  # texts of the boxes next to it, lines kept
     boxes: list[Shape] = field(default_factory=list, repr=False)  # those boxes
     core_target: str | None = None  # Route to Interaction Plan: the applet in the CORE plan (yellow shape)
+    starts: list[str] = field(default_factory=list)  # texts of the Start shapes connected to it ("Start", "Start (x)")
 
 
 @dataclass
@@ -104,16 +102,6 @@ def _text(shape: ET.Element) -> str:
         return ""
     lines = (re.sub(r"\s+", " ", line).strip() for line in "".join(t.itertext()).splitlines())
     return "\n".join(line for line in lines if line)
-
-
-def _odd_lines(shape: ET.Element) -> list[str]:
-    """The lines of the shape's text holding characters that only look like spaces (a non-breaking space, a tab,
-    a zero-width space...), as written; _text reads them as ordinary spaces."""
-    t = shape.find("v:Text", NS)
-    if t is None:
-        return []
-    lines = (line.strip(" ") for line in "".join(t.itertext()).splitlines())  # Enter and Shift+Enter end a line
-    return [line for line in lines if textcheck.odd_characters(line)]
 
 
 def _cell(shape: ET.Element, name: str) -> str | None:
@@ -157,7 +145,7 @@ def _shapes(parent: ET.Element, masters: dict, dx: float = 0.0, dy: float = 0.0)
         m_fill, m_w, m_h = masters.get(s.get("Master"), (None, 0.0, 0.0))
         w, h = _num(s, "Width") or m_w, _num(s, "Height") or m_h
         fill = _cell(s, "FillForegnd") or m_fill
-        yield Shape(s.get("ID"), _text(s), fill.lower() if fill else None, x, y, w, h, _odd_lines(s)), s
+        yield Shape(s.get("ID"), _text(s), fill.lower() if fill else None, x, y, w, h), s
         yield from _shapes(s, masters, x - _num(s, "LocPinX"), y - _num(s, "LocPinY"))
 
 
@@ -302,6 +290,11 @@ def _overlapping_labels(page: Page, by_shape: dict[str, Applet], notes: list[str
     return labels
 
 
+# A shape reading "Start" marks the initial applet with its connector; "Start (Transfer)" and the like mark other
+# ways in, for the reader (user, 2026-12-05).
+START_TEXT = re.compile(r"^start(\s*\(.*\))?$", re.I | re.S)
+
+
 def page_applets(page: Page, colours: dict[str, str] = VIESSMANN_COLOURS,
                  near: float = 1.0) -> tuple[list[Applet], list[str]]:
     """The applets a page designs, with their connections by name and their detail boxes; and the notes
@@ -316,10 +309,14 @@ def page_applets(page: Page, colours: dict[str, str] = VIESSMANN_COLOURS,
     def in_legend(s: Shape) -> bool:
         return any(abs(s.x - f.x) <= f.w / 2 and abs(s.y - f.y) <= f.h / 2 for f in frames if f is not s)
 
+    start_shapes: dict[str, Shape] = {}
     for s in page.shapes.values():
         if not s.text:
             continue
         if s.fill in colours and in_legend(s):
+            continue
+        if START_TEXT.match(s.text.strip()) and not in_legend(s):
+            start_shapes[s.id] = s  # any colour: the shape marking where calls come in
             continue
         if s.fill in colours:
             name = applet_name(s.text)
@@ -356,12 +353,14 @@ def page_applets(page: Page, colours: dict[str, str] = VIESSMANN_COLOURS,
                 a.next.append((label, b.name))
         elif src in route_of and b:
             route_of[src].next.append(("return", b.name))
+        elif src in start_shapes and b:
+            b.starts.append(re.sub(r"\s+", " ", start_shapes[src].text).strip())
         elif (a and dst is None) or (b and src is None):
             notes.append(f"a connector from '{a.name if a else '?'}' to '{b.name if b else '?'}' is not "
                          "attached at both ends")
     # Each detail box goes to the nearest applet; a numbered marker only to the applet it sits on.
     for s in page.shapes.values():
-        if s.text and s.fill in DETAIL_FILLS and applets:
+        if s.text and s.fill in DETAIL_FILLS and applets and s.id not in start_shapes:
             best = min(applets.values(), key=lambda a: _distance(a.shape, s))
             reach = 0.0 if is_marker(s) else near
             if _distance(best.shape, s) <= reach:

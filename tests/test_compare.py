@@ -240,3 +240,13 @@ def test_a_non_breaking_space_in_a_data_source_value_is_a_problem():
     report = compare_docs(plan(), target)
     assert report["problems"] == ["target: 'SDS' DataSources[0].Value 'Queue FR Service HeatPump[NBSP]Voice' contains "
                                   "a non-breaking space"]
+
+
+def test_a_non_breaking_space_is_a_problem_not_a_difference():
+    def sds(value):
+        doc = plan()
+        doc["applets"].append({"name": "SDS", "kind": "Set Data Source", "type": "SetDataSource", "next": {},
+                               "settings": {"DataSources": [{"Key": "Q", "Value": value}]}})
+        return doc
+    report = compare_docs(sds("Queue FR Service HeatPump Voice"), sds("Queue FR Service HeatPump\xa0Voice"))
+    assert report["differences"] == [] and len(report["problems"]) == 1
