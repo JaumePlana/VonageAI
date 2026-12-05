@@ -173,6 +173,31 @@ class Source:
     live: str | None  # where the plan comes from: "Viessmann-test (exported ...)"; None: the design
     settings: dict
     pictures: list[visio.Picture]
+    transfers: list[dict] = field(default_factory=list)  # transfer_plans(): the other pages' transfer plans
+
+
+def transfer_plans(pages: list, skip: str) -> list[dict]:
+    """The transfer plans the other pages of the file design: plans that set data sources (their first applet)
+    and route to a CORE plan whose name says "Transfer" (an agent transfers a call to them; the CORE plan brings
+    it back into the hotline plan, which routes it by those data sources). [{"page", "plan", "params"}]"""
+    out = []
+    for page in pages:
+        if page.name == skip:
+            continue
+        applets, notes = visio.page_applets(page)
+        if not applets:
+            continue
+        doc = visio_plan.convert(page, applets, notes).doc
+        by_name = {a["name"]: a for a in doc["applets"]}
+        if not any(a["type"] == "Shim" and "transfer" in ((a.get("settings") or {}).get("TargetPlan") or "").lower()
+                   for a in doc["applets"]):
+            continue
+        first = by_name.get(doc["plan"].get("initialApplet") or "")
+        if first is None or first["type"] != "SetDataSource":
+            continue
+        params = {d["Key"]: d.get("Value") or "" for d in first["settings"].get("DataSources") or []}
+        out.append({"page": page.name, "plan": doc["plan"]["name"], "params": params})
+    return out
 
 
 def load_settings(paths: list[Path]) -> dict:
@@ -189,20 +214,24 @@ def load_settings(paths: list[Path]) -> dict:
 
 
 def load(vsdx: Path, page_name: str, plan: dict | None, settings: dict) -> Source:
-    pages = [p for p in visio.read_pages(vsdx) if p.name == page_name]
+    every = visio.read_pages(vsdx)
+    pages = [p for p in every if p.name == page_name]
     if not pages:
         raise ValueError(f"No page '{page_name}' in {vsdx}")
     applets, notes = visio.page_applets(pages[0])
     design = visio_plan.convert(pages[0], applets, notes)
-    top = max((a.shape.y + a.shape.h / 2 for a in applets), default=0.0)
-    # The IVR flow pictures: those above the first applet, under a title.
-    pictures = [p for p in visio.page_pictures(vsdx, page_name) if p.top > top and p.title]
+    # The IVR flow pictures: those above the first applet of the flow (not the stencil shapes, which may sit
+    # higher), under a title that is not the legend's ("LEGENDE UND SHAPE TEMPLATES"; user, 2026-12-05).
+    flow, _ = visio_plan.drop_stencil(applets)
+    top = max((a.shape.y + a.shape.h / 2 for a in flow), default=0.0)
+    pictures = [p for p in visio.page_pictures(vsdx, page_name)
+                if p.top > top and p.title and not re.match(r"^LEGEND", p.title.strip(), re.I)]
     live = None
     if plan is not None:
         src = plan.get("source") or {}
         live = f"{src.get('account', '?')}, exported {str(src.get('exportedAt', ''))[:10]}"
     return Source(vsdx, page_name, design, {a.name: a for a in applets}, visio.loose_boxes(pages[0], applets),
-                  plan if plan is not None else design.doc, live, settings, pictures)
+                  plan if plan is not None else design.doc, live, settings, pictures, transfer_plans(every, page_name))
 
 
 # ------------------------------------------------------------------ following a call
@@ -395,9 +424,10 @@ class Plan:
                 return [], key
         return [], next(iter(nxt))
 
-    def walk(self, number: dict, start: dict, picks: dict, max_visits: int = 3) -> Call:
+    def walk(self, number: dict, start: dict, picks: dict, max_visits: int = 3, entry: str | None = None) -> Call:
+        """A call from the initial applet (or entry: another way in, e.g. a transfer back into the plan)."""
         state, hops, forks, visits = dict(start), [], [], {}
-        name = self.initial
+        name = entry or self.initial
         while name:
             a = self.applets.get(name)
             if a is None:
@@ -425,12 +455,12 @@ class Plan:
                 break
         return Call(number, hops, dict(picks), forks)
 
-    def explore(self, number: dict, start: dict, limit: int = 600) -> list[Call]:
+    def explore(self, number: dict, start: dict, limit: int = 600, entry: str | None = None) -> list[Call]:
         """Every combination of the decisions the plan does not take itself."""
         calls, stack = [], [{}]
         while stack and len(calls) < limit:
             picks = stack.pop()
-            call = self.walk(number, start, picks)
+            call = self.walk(number, start, picks, entry=entry)
             free = [(n, v, o) for n, v, o in call.forks if (n, v) not in picks]
             if free:
                 n, v, opts = free[0]
@@ -583,12 +613,37 @@ class Builder:
         self.numbers = numbers
         self.prod_numbers = [n for n in src.design.numbers if n.get("account") == "prod"]
         self.start = {n["address"]: {**props, **n["properties"]} for n in numbers}
+        # Transfers (the other pages' transfer plans): data only they set (FlowType = Transfer) is empty on a
+        # direct call, so a router on it is decided, not a branch of the direct calls.
+        self.transfers = src.transfers
+        plan_sets = {d["Key"] for a in self.plan.applets.values() if a["type"] == "SetDataSource"
+                     for d in (a.get("settings") or {}).get("DataSources") or []}
+        only_transfer = {k for t in self.transfers for k in t["params"]} - plan_sets - set(props)
+        for start in self.start.values():
+            for k in only_transfer:
+                start.setdefault(k, "")
+        self.transfer_entry = self._transfer_entry()
+        self.transfer_calls = [(t, self.plan.walk({"address": "", "label": t["plan"], "properties": {}},
+                                                  {**props, **t["params"]}, {}, entry=self.transfer_entry))
+                               for t in self.transfers] if self.transfer_entry else []
         self.leaves = {n["address"]: self.plan.explore(n, self.start[n["address"]]) for n in numbers}
         self.cases: list[TestCase] = []
         self.order: list[str] = []
         self.untestable: dict[tuple[str, str], str] = {}
         self.questions: list[dict] = []
         self.representative: dict[str, str] = {}  # ACD -> the ACD with the same settings tested in full
+
+    def _transfer_entry(self) -> str | None:
+        """Where a transferred call comes back into the plan: an applet no connection leads to, other than the
+        initial one; of several, a Data Router on a data source the transfer plans set."""
+        if not self.transfers:
+            return None
+        targets = {t for a in self.plan.applets.values() for t in (a.get("next") or {}).values()}
+        entries = [n for n in self.plan.applets if n not in targets and n != self.plan.initial]
+        keys = {k for t in self.transfers for k in t["params"]}
+        return next((n for n in entries if any(r.get("LeftHandDataSource") in keys for r in
+                                               (self.applet(n).get("settings") or {}).get("RoutingRules") or [])),
+                    entries[0] if entries else None)
 
     # ----- small helpers
     def label(self, number: dict) -> str:
@@ -721,7 +776,7 @@ class Builder:
             elif h.type == "Menu":
                 steps.append(self.menu_step(h, how.get(h.applet, "key")))
             elif h.type == "VirtualAssistant":
-                steps.append(self.va_step(call, h, how.get(h.applet, "none")))
+                steps += self.va_steps(call, h, how.get(h.applet, "none"))
             elif h.type == "DigitStringCollection":
                 variant = "noinput" if h.key == "TimeoutApplet" else how.get(h.applet, "entered")
                 prompt = s.get("InitialTextToSpeak") or ""
@@ -731,7 +786,7 @@ class Builder:
                               text + ("\nAfter the prompts without input the call continues." if variant == "noinput"
                                       else ""), "VCC"))
             elif h.type == "Shim":
-                steps += self.shim_steps(h, last)
+                steps += self.shim_steps(h, last, how)
             elif h.type == "CallDivert":
                 numbers = ", ".join(d.get("Value", "") for d in s.get("DeliveryNumbers") or [])
                 steps.append((f"Transfer: {h.applet}", "", "", f"The call is transferred to {numbers or 'the number set'}.",
@@ -745,7 +800,7 @@ class Builder:
                 steps.append(("Repeat", "", "", f"'{h.applet}' is reached again: the call loops.", "VCC"))
         return steps
 
-    def shim_steps(self, h: Hop, last: bool) -> list[Step]:
+    def shim_steps(self, h: Hop, last: bool, how: dict | None = None) -> list[Step]:
         a = self.applet(h.applet)
         target = (a.get("settings") or {}).get("TargetPlan")
         cfg = self.announcements.get(h.applet)
@@ -762,6 +817,8 @@ class Builder:
                             + (f"\n{cfg['note']}" if cfg.get("note") else ""), "VCC"))
             elif not ok and cfg.get("otherwise"):
                 out.append((h.applet.replace("CORE Function ", "CORE Function: "), "", "", cfg["otherwise"], "VCC"))
+        if last and target and core_kind(a) == "callback":
+            return out + self.callback_steps(h, (how or {}).get("_callback") == "fail")
         if last:
             what = f"The call is routed to the Interaction Plan '{target}'." if target else (
                 f"The call is routed to '{h.applet}': the route has no target plan yet (see Open Questions).")
@@ -769,6 +826,58 @@ class Builder:
                 what += " The caller is offered a callback."
             out.append((h.applet.replace("CORE Function ", "CORE Function: "), "", "", what, "VCC"))
         return out
+
+    # ----- callback request (a CORE plan creating a Case)
+    def case_fields(self, state: dict) -> list[str]:
+        """The new Case's fields from the CaseDetails_ data sources set on the way (subject, priority...)."""
+        out = []
+        for k, v in state.items():
+            if not k.startswith("CaseDetails_"):
+                continue
+            label = re.sub(r"Vonage|ManuallySelected", "", k[len("CaseDetails_"):]) or k
+            if not known(v):
+                v = ("the priority of the call (CORE Function: Set Priority Voice)" if "priority" in v.lower()
+                     else f"the value of {v}")
+            out.append(f"- {_field_label(label)} = {v}")
+        return out
+
+    def core_announcement(self, shim: str) -> str:
+        """What the CORE plan plays at its end: from the settings, else the design's green box next to a box that
+        names the CORE plan and an announcement ("Announcement exists in CORE Create Callback Case")."""
+        cfg = self.announcements.get(shim) or {}
+        if cfg.get("text"):
+            return f'Listened in {cfg.get("language") or self.language}: "{cfg["text"]}"'
+        target = ((self.applet(shim).get("settings") or {}).get("TargetPlan") or "").replace("Function:", "").strip()
+        words = re.sub(r"\s+", " ", target).lower()
+        label = next((b for b in self.src.loose if "announcement" in b.text.lower()
+                      and words and words in re.sub(r"\s+", " ", b.text.replace("Function:", "")).lower()), None)
+        if label is None:
+            return ""
+        green = [b for b in self.src.loose if b.fill == "#00b050"]
+        if not green:
+            return ""
+        box = min(green, key=lambda b: (b.x - label.x) ** 2 + (b.y - label.y) ** 2)
+        return render(spoken([box.text]), self.language)
+
+    def callback_steps(self, h: Hop, fail: bool) -> list[Step]:
+        a = self.applet(h.applet)
+        s = a.get("settings") or {}
+        name = h.applet.replace("CORE Function ", "CORE Function: ")
+        route = (name, "", "", f"The call is routed to the Interaction Plan '{s.get('TargetPlan')}'"
+                 + (f" (applet '{s['TargetApplet']}')" if s.get("TargetApplet") else "") + ".", "VCC")
+        fields = self.case_fields(h.state)
+        if fail:
+            cfg = self.announcements.get(h.applet) or {}
+            return [route, ("The Case is not created (technical error)", "", "",
+                            "A failure announcement is played: " + (f'"{cfg["failure"]}"' if cfg.get("failure")
+                                                                    else "(the design does not give its text)")
+                            + "\nNo new Case in Salesforce.", "VCC")]
+        played = self.core_announcement(h.applet)
+        return [route, ("The Case is created", "", "", "A new Case is created in Salesforce.\n"
+                        + (f"Announcement: {played}" if played else "Announcement: (the design does not give its text)"),
+                        "VCC"),
+                ("Check the new Case in Salesforce", "", "", "The caller's new Case:\n" + "\n".join(fields or ["- (no Case "
+                 "details set by the IVR)"]), "Salesforce")]
 
     def menu_step(self, h: Hop, how: str) -> Step:
         s = self.applet(h.applet).get("settings") or {}
@@ -805,22 +914,29 @@ class Builder:
         return any(self.applet(x.applet)["type"] == "Shim" and core_kind(self.applet(x.applet)) == "equipment"
                    for x in call.hops[idx:])
 
-    def va_step(self, call: Call, h: Hop, how: str) -> Step:
-        text = self.heard(h.applet, h.state)
+    def va_steps(self, call: Call, h: Hop, how: str) -> list[Step]:
+        """The Virtual Assistant's prompt, then what the tester does (user, 2026-12-05: the action as a step of
+        its own): give no serial number, an invalid one or a valid one."""
+        nxt = self.applet(h.applet)["next"]
         if h.key != "NextApplet":
-            return (f"{h.applet}: not available", "", "", "The Virtual Assistant does not answer (failure): "
-                    f"the call continues with '{self.applet(h.applet)['next'].get(h.key)}'.", "VCC")
+            return [(f"{h.applet}: not available (technical)", "", "", "The Virtual Assistant fails: no prompt, nothing "
+                     f"is asked; the call continues with '{nxt.get(h.key)}'.", "VCC")]
         serial = self.serial_va(call, h)
         thing = "serial number" if serial else "answer"
+        prompt = (h.applet, "", "", self.heard(h.applet, h.state), "VCC")
+        go_on = f"The Virtual Assistant ends; the call continues with '{nxt.get('NextApplet')}'."
         if how == "valid":
-            return (f"{h.applet}: give a valid {thing}", "",
-                    "Serial number of an Equipment in Salesforce" if serial else "A valid answer", text, "VCC")
+            return [prompt, (f"Enter a valid {thing}" + (" (of an Equipment in Salesforce)" if serial else "")
+                             + ", then confirm as the prompt explains", "",
+                             "Serial number of an Equipment in Salesforce" if serial else "A valid answer",
+                             ("The serial number is taken. " if serial else "") + go_on, "VCC")]
         if how == "unknown":
-            return (f"{h.applet}: give a {thing} that does not exist", "",
-                    "e.g. 1234567890123456" if serial else "An answer the Virtual Assistant cannot use", text, "VCC")
-        if how == "silent":
-            return (f"{h.applet}: do not answer", "", "", text + "\nThe call continues without an answer.", "VCC")
-        return (f"{h.applet}: give no {thing} (as the prompt explains)", "", "", text, "VCC")
+            return [prompt, (f"Enter an invalid {thing}" + (" (no Equipment in Salesforce has it)" if serial else "")
+                             + ", then confirm as the prompt explains", "",
+                             "e.g. 1234567890" if serial else "An answer the Virtual Assistant cannot use",
+                             ("The number is taken as entered. " if serial else "") + go_on, "VCC")]
+        return [prompt, (f"Give no {thing} (as the prompt explains)", "", "",
+                         ("No serial number is taken. " if serial else "") + go_on, "VCC")]
 
     # ----- agents, queues, Voice Call
     def skills(self, call: Call) -> list[str]:
@@ -856,6 +972,18 @@ class Builder:
         va_how = how.get(va.applet, "none") if va else None
         kinds = {core_kind(a) for a in self.plan.applets.values() if a["type"] == "Shim"}
         seen = set()
+        # Voice Call fields the Virtual Assistant's answers fill (empty when it is not asked or fails)
+        from_va = {d.get("Destination", "").strip("$()") for a in self.plan.applets.values()
+                   if a["type"] == "VirtualAssistant"
+                   for d in (a.get("settings") or {}).get("VirtualAssistantParamsToDataSourcesMapping") or []}
+        from_va.add("Vonage_CallerInputSerialNumber")  # the designs' VA mapping, when the plan has none yet
+        va_fields = {_field_label(p.get("CrmField") or "") for a in self.plan.applets.values()
+                     if a["type"] == "DataRetriever"
+                     for p in ((a.get("settings") or {}).get("CrmCreationViewModel") or {}).get("CrmObjectParameters") or []
+                     if (p.get("Value") or "").strip("$()") in from_va} if va or any(
+            a["type"] == "VirtualAssistant" for a in self.plan.applets.values()) else set()
+        va_ok = va is not None and va.key == "NextApplet"
+        written = set()
         for h in call.hops:
             a = self.applet(h.applet)
             s = a.get("settings") or {}
@@ -869,8 +997,9 @@ class Builder:
                         continue
                     value = h.state.get(p.get("Value") or "")
                     if not known(value):
-                        value = ("the number entered" if va_how in ("valid", "unknown") else "empty") if va else \
-                            f"the value of {p.get('Value')}"
+                        value = ("the number entered" if va_how in ("valid", "unknown") and va_ok else "empty") \
+                            if va else f"the value of {p.get('Value')}"
+                    written.add(_field_label(f))
                     lines.append(f"- {_field_label(f)} = {value}")
             if h.type == "Shim":
                 kind = core_kind(a)
@@ -883,14 +1012,18 @@ class Builder:
                                   "without": "- No Case linked (the caller has no Case)"}.get(
                         how.get("_case"), "- The caller's existing Case is linked, if the caller has one (see Existing_Case)"))
                 elif kind == "equipment":
-                    lines.append({"valid": "- The Equipment of the serial number is shown",
-                                  "unknown": "- No Equipment found"}.get(va_how, "- No Equipment (no serial number given)"))
+                    lines.append({"valid": "- Equipment = the Equipment of the serial number is shown",
+                                  "unknown": "- Equipment = empty (no Equipment has the number entered)"}.get(
+                        va_how if va_ok else None, "- Equipment = empty (no serial number given)"))
                 elif kind == "priority":
                     lines.append("- Voice Call Priority set (CORE Function: Set Priority Voice)")
         if "case" in kinds and "case" not in seen:
             lines.append("- No Case linked (the existing Case is not searched for this call)")
+        why = " (the Virtual Assistant failed)" if va and not va_ok else "" if va else " (no serial number asked)"
+        for label in sorted(va_fields - written):
+            lines.append(f"- {label} = empty{why}")
         if "equipment" in kinds and "equipment" not in seen:
-            lines.append("- No Equipment (no serial number asked)")
+            lines.append(f"- Equipment = empty{why or ' (no serial number given)'}")
         return lines
 
     def queue_entry_text(self, acd: str, state: dict, waiting: bool) -> str:
@@ -954,6 +1087,8 @@ class Builder:
         self.va_tests()
         self.collect_tests()
         self.case_tests()
+        self.callback_tests()
+        self.transfer_tests()
         self.queue_tests()
         self.priority_tests()
         self.end_tests()
@@ -1143,11 +1278,12 @@ class Builder:
                 pre = [("Check the Virtual Assistant is configured", "", "",
                         f"Applet '{name}' has its Virtual Agent ID and phone number (today: placeholders, see Open "
                         "Questions).", "VCC Admin")]
-            for i, (how, title) in enumerate((("valid", "gives a valid {t}"), ("unknown", "gives a {t} that does not exist"),
-                                              ("none", "gives no {t}"), ("silent", "does not answer"))):
+            # The caller's three answers (user, 2026-12-05); the failure is the technical test below.
+            for i, (how, title) in enumerate((("none", "gives no {t}"), ("unknown", "enters an invalid {t}"),
+                                              ("valid", "enters a valid {t}"))):
                 t = "serial number" if self.serial_va(base, base.hop(name)) else "answer"
                 self.tc(sheet, f"{self.label(base.number)} caller {title.format(t=t)}",
-                        self.full(base, {name: how}, pre=pre if i == 0 else []), [base], "High" if i < 3 else "Medium")
+                        self.full(base, {name: how}, pre=pre if i == 0 else []), [base])
             # one valid call per path of the other numbers that reaches it; the menu options that do not ask
             done = set()
             for c in self.mains():
@@ -1161,7 +1297,7 @@ class Builder:
                 done.add(key)
                 what = f" ({self.option_name(menu)})" if menu else ""
                 thing = "serial number" if self.serial_va(c, c.hop(name)) else "answer"
-                self.tc(sheet, f"{self.label(c.number)} caller{what} gives a valid {thing}", self.full(c, {name: "valid"}), [c])
+                self.tc(sheet, f"{self.label(c.number)} caller{what} enters a valid {thing}", self.full(c, {name: "valid"}), [c])
             for c in self.mains():
                 menu = next((h for h in c.hops if h.type == "Menu"), None)
                 if menu is None or c.passes(name):
@@ -1176,8 +1312,9 @@ class Builder:
                         self.full(c), [c])
             if "FailureApplet" in a.get("next", {}):
                 c = self.walk(base.number, {**base.picks, (name, base.hop(name).visit): "FailureApplet"})
-                self.tc(sheet, f"{name} not available", self.full(c, pre=[(
-                    "The Virtual Assistant is not reachable (e.g. not configured yet)", "", "", "", "VCC Admin")]), [c], "Medium")
+                self.tc(sheet, f"{name} fails (technical)", self.full(c, pre=[(
+                    "Only if the Virtual Assistant is not reachable (technical error; e.g. not configured)", "", "", "",
+                    "VCC Admin")]), [c], "Medium", "Difficult to provoke: needs the Virtual Assistant to be unreachable.")
 
     def option_name(self, menu: Hop) -> str:
         k = menu.key[8:] if menu.key.startswith("Choices.") else ""
@@ -1195,6 +1332,147 @@ class Builder:
             if "TimeoutApplet" in a["next"]:
                 c = self.walk(base.number, {**base.picks, (name, base.hop(name).visit): "TimeoutApplet"})
                 self.tc(name, f"{name}: the caller enters nothing", self.full(c), [c])
+
+    def callback_tests(self) -> None:
+        """Callback requests: a CORE plan creating a Case (user, 2026-12-05). The applets that lead only to it (a
+        priority, a menu for the subject, the subjects) are the request; the connections into them are where it
+        is offered (closed hours, a queue's voluntary breakout). Every menu option is tested from the first way
+        in; one request from each other way in; and the Case not created (technical)."""
+        shims = {n for n, a in self.plan.applets.items() if a["type"] == "Shim" and core_kind(a) == "callback"
+                 and (a.get("settings") or {}).get("TargetPlan")}
+        if not shims:
+            return
+        chain = set(shims)
+        changed = True
+        while changed:
+            changed = False
+            for n, a in self.plan.applets.items():
+                nxt = set((a.get("next") or {}).values())
+                if n not in chain and a["type"] not in ("ACD", "ScheduleRouter") and nxt and nxt <= chain:
+                    chain.add(n)
+                    changed = True
+        entries = [(n, k) for n, a in self.plan.applets.items() if n not in chain
+                   for k, t in (a.get("next") or {}).items() if t in chain]
+        entries.sort(key=lambda e: self.applet(e[0])["type"] != "ScheduleRouter")  # the simplest way in first
+        menus = [n for n in chain if self.applet(n)["type"] == "Menu"]
+        sheet = "Callback_Request"
+        for i, (name, key) in enumerate(entries):
+            base = next((c for c in self.mains() if c.passes(name)), None)
+            if base is None:
+                continue
+            hop = base.hop(name)
+            picks = {**{k: v for k, v in base.picks.items() if k[0] != name}, (name, hop.visit): key}
+            t = self.applet(name)["type"]
+            options = ([(m, k) for m in menus for k in self.plan.options(self.applet(m), {}, 1)[0]] if i == 0
+                       else [(m, self.plan.options(self.applet(m), {}, 1)[0][0]) for m in menus[:1]]) or [(None, None)]
+            for menu, mkey in options:
+                c = self.walk(base.number, {**picks, (menu, 1): mkey} if menu else picks)
+                end = c.end
+                subject = end.state.get("CaseDetails_Subject")
+                choice = ("no option (no input)" if mkey == "TimeoutApplet" else f"option {mkey[8:]}") if mkey else ""
+                where = self.callback_where(name, key)
+                title = f"{where}: {choice}" + (f", Case '{subject}'" if known(subject) else "")
+                self.tc(sheet, title, self.callback_call(c, name, key, t), [c], "High" if mkey != "TimeoutApplet" else "Medium")
+            if i == 0:
+                menu, mkey = options[0]
+                c = self.walk(base.number, {**picks, (menu, 1): mkey} if menu else picks)
+                self.tc(sheet, f"{self.callback_where(name, key)}: the Case is not created (technical)",
+                        self.callback_call(c, name, key, t, {"_callback": "fail"}), [c], "Low",
+                        "Cannot be provoked by the tester: the CORE plan fails to create the Case.")
+
+    def callback_where(self, name: str, key: str) -> str:
+        if key.startswith("ScheduleMappings."):
+            return f"Callback request in the {key.split('.', 1)[1].lower()} hours"
+        if key.startswith("App"):
+            return f"Callback request from '{name}', voluntary breakout key {key[3:]}"
+        return f"Callback request from '{name}' ({key})"
+
+    def callback_call(self, c: Call, name: str, key: str, t: str, how: dict | None = None) -> list[Step]:
+        how = how or {}
+        if t == "ACD":
+            s = self.applet(name).get("settings") or {}
+            n = int(s.get("BreakoutAvailable") or 0)
+            music = s.get("MusicDuration") or "0"
+            wait = ([(f"Wait for the {RETRY[n]} retry (after {n} x {music} seconds of music)", "", "",
+                      self.timeline(name, c.acd().state), "VCC")] if n else [])
+            return (self.waiting(c)[:-1] + wait + [(f"Press {key[3:]}", "", "", "The call leaves the queue: the caller is "
+                                                    "asked for the callback request.", "VCC")]
+                    + self.ivr_steps(Call(c.number, c.hops[c.hops.index(c.acd()) + 1:], {}, []), how, stop_at_acd=False))
+        data = ""
+        if t == "ScheduleRouter":
+            status = key.split(".", 1)[1]
+            sched = self.plan.schedules.get((self.applet(name).get("settings") or {}).get("Schedule") or "")
+            w = next((w for w in schedule_windows(sched) if w.status == status and w.kind in ("outside", "day", "gap")),
+                     None) if sched else None
+            data = (f"{w.when}, {w.example} ({sched.get('timezone')}); not a holiday" if w
+                    else f"A time with status {status}; not a holiday")
+        return self.full(c, how, data=data)
+
+    def transfer_tests(self) -> None:
+        """An agent transfers an answered call to a transfer plan (another page of the design): the call comes back
+        into this plan at its transfer entry and goes to the transfer's queue (user, 2026-12-05; the CH Sales sheets'
+        TransferTo_ tests): the second agent available, online but not available, offline."""
+        for t, tc in self.transfer_calls:
+            target = tc.acd()
+            if target is None:
+                continue
+            groups = {g["DisplayId"] for g in self.groups(target.applet)}
+            calls = [c for c in self.mains() if c.acd() is not None and c.acd().key == "answered"
+                     and c.acd().applet != target.applet]
+            first = next((c for c in calls if not groups & {g["DisplayId"] for g in self.groups(c.acd().applet)}),
+                         calls[0] if calls else None)
+            if first is None:
+                continue
+            short = t["plan"].removeprefix(t["params"].get("RoutingCountry", "") + " ").removeprefix("Transfer ")
+            sheet = f"TransferTo_{short}"
+            skills1, skills2 = self.skills(first), self.skills(tc)
+            a1, a2 = first.acd().applet, target.applet
+
+            def agent(who: str, acd: str, skills: list[str], status: str) -> Step:
+                verb = {"available": "Login {w} and change status to Available", "busy": "Login {w} and change status to "
+                        "not Available (e.g. Manual Cases)", "offline": "Logoff {w}"}[status].format(w=who)
+                state = {"available": "online and Available", "busy": "online but NOT Available",
+                         "offline": "offline"}[status]
+                return (verb, "", "", f"{who.capitalize()} in Group {self.group_text(acd)}"
+                        + (f" with skill {', '.join(skills)}" if skills else "") + f"; {state}.", "Salesforce")
+            before = [self.call_step(first.number, first)] + self.ivr_steps(first) + [
+                ("Agent1 answers the call", "", "", f"Ringing tone for the caller ({a1}); agent1 can answer the call.",
+                 "Salesforce"),
+                ("Voice Call record shows the info from the IVR", "", "",
+                 "Information in the Voice Call record:\n" + "\n".join(self.vc_lines(first, {}) or ["- (nothing)"]),
+                 "Salesforce"),
+                (f"Agent1 transfers the call to Interaction Plan \"{t['plan']}\"", "", t["plan"],
+                 f"The call comes back to '{self.plan.doc['plan'].get('name')}' at '{self.transfer_entry}' and is routed "
+                 f"to {a2}.", "Salesforce")]
+            route = self.ivr_steps(tc)
+            # what the first call's IVR asked (the serial number) is not asked again
+            lines2 = [x.split(" = ")[0] + " = as after the first call (not asked again)" if "asked)" in x else x
+                      for x in self.vc_lines(tc, {})]
+            vc2 = ("Voice Call record shows the info from the IVR", "", "",
+                   "Information in the Voice Call record:\n" + "\n".join(lines2 or ["- (nothing)"]), "Salesforce")
+            end = ("Hang up the call", "", "", "Call ended, agent2 in Wrap Up.", "Salesforce")
+            answer = ("Agent2 answers the call", "", "", "Ringing tone for the caller; agent2 can answer the call.",
+                      "Salesforce")
+            nxt = self.applet(a2).get("next") or {}
+            what = "The call stays in the queue until the caller hangs up."
+            if "NoAgentsLoggedInApplet" in nxt:
+                what = f"No agent logged in: the call leaves the queue and continues with '{nxt['NoAgentsLoggedInApplet']}'."
+            elif "QueueTimeoutApplet" in nxt:
+                what = (f"After {(self.applet(a2).get('settings') or {}).get('QueueTimeoutAsSeconds')} seconds the call "
+                        f"leaves the queue and continues with '{nxt['QueueTimeoutApplet']}'.")
+            title = f"Transferred call to {a2}"
+            self.tc(sheet, f"{title}: agent of Group {self.group_text(a2)} available",
+                    [agent("agent1", a1, skills1, "available"), agent("agent2", a2, skills2, "available")] + before + route
+                    + [answer, vc2, end], [first, tc])
+            self.tc(sheet, f"{title}: agent of Group {self.group_text(a2)} online but not available",
+                    [agent("agent1", a1, skills1, "available"), agent("agent2", a2, skills2, "busy")] + before + route
+                    + [("Waiting in the queue", "", "", self.timeline(a2, target.state), "VCC"),
+                       ("Change agent2's status to Available", "", "", "The waiting music changes to the ringing tone.",
+                        "Salesforce"), answer, vc2, end], [first, tc])
+            self.tc(sheet, f"{title}: agent of Group {self.group_text(a2)} offline",
+                    [agent("agent1", a1, skills1, "available"), agent("agent2", a2, skills2, "offline")] + before + route
+                    + [("Waiting in the queue", "", "", self.timeline(a2, target.state), "VCC"),
+                       ("Wait", "", "", what, "VCC")], [first, tc], "Medium")
 
     def case_tests(self) -> None:
         shims = [n for n, a in self.plan.applets.items() if a["type"] == "Shim" and core_kind(a) == "case"]
@@ -1567,7 +1845,8 @@ class Builder:
 
     def coverage_notes(self) -> None:
         covered = self.covered()
-        reached = {h.applet for n in self.numbers for c in self.leaves[n["address"]] for h in c.hops}
+        reached = {h.applet for n in self.numbers for c in self.leaves[n["address"]] for h in c.hops} | {
+            h.applet for _, c in self.transfer_calls for h in c.hops}
         for name, typ, key, target in self.plan.edges():
             if (name, key) in covered:
                 continue
@@ -1634,7 +1913,20 @@ def design_differences(design: dict, live: dict, where: str) -> list[dict]:
             if str(a or "") != str(b or "") and not (k == "MaxQueueLength" and not a):
                 out.append({"applet": name, "topic": f"{name}: {k}", "design": str(a), "remark": f"{where}: {b}",
                             "status": "Open", "tests": ""})
+        if d["type"] == "DataRouter":
+            # rules compared by what they test and where they lead: their order does not matter when no two of
+            # them can hold for the same call (the designs' "equals" rules)
+            def routes(x: dict) -> dict[str, str | None]:
+                rules = (x.get("settings") or {}).get("RoutingRules") or []
+                return {rule_text(r): (x.get("next") or {}).get(f"RoutingRules.{i}") for i, r in enumerate(rules)}
+            ra, rb = routes(d), routes(l_)
+            for r in sorted(set(ra) | set(rb)):
+                if ra.get(r) != rb.get(r):
+                    out.append({"applet": name, "topic": f"{name}: rule {r}", "design": str(ra.get(r) or "(none)"),
+                                "remark": f"{where}: {rb.get(r) or '(none)'}", "status": "Open", "tests": ""})
         for k in sorted(set(d.get("next") or {}) | set(l_.get("next") or {})):
+            if d["type"] == "DataRouter" and k.startswith("RoutingRules."):
+                continue
             a, b = (d.get("next") or {}).get(k), (l_.get("next") or {}).get(k)
             if a != b:
                 out.append({"applet": name, "topic": f"{name}: connection {k}", "design": str(a or "(none)"),

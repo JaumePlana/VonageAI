@@ -63,26 +63,43 @@ def _strings(value: Any, path: str) -> Iterator[tuple[str, str]]:
             yield from _strings(v, f"{path}[{i}]")
 
 
+def problems(text: str, allow: set[str] | frozenset[str] = frozenset(), ends: bool = True) -> list[str]:
+    """What is wrong with a name or value: odd characters, a space at its start or end (ends; user, 2026-12-05:
+    Viessmann-test has "CallbackAnnouncement" and "CallbackAnnouncement " as two data sources), and a data source
+    reference "$( name )" with a space inside its brackets."""
+    out = odd_characters(text, allow)
+    if ends and text != text.lstrip(" "):
+        out.append("a space at the start")
+    if ends and text != text.rstrip(" "):
+        out.append("a space at the end")
+    refs = [m for m in re.findall(r"\$\(([^()]*)\)", text) if m != m.strip(" ")]
+    if refs:
+        out.append("a space inside " + ", ".join(f"'$({m})'" for m in dict.fromkeys(refs)))
+    return out
+
+
 def plan_warnings(doc: dict) -> list[tuple[str | None, str]]:
-    """(applet name or None for the plan, warning) for every odd character in a vccflow.plan/1 document's names
-    and settings. Data Connectors may hold newlines and tabs; values that may hold credentials are not shown."""
+    """(applet name or None for the plan, warning) for every odd character, and every space at the start or end,
+    of a vccflow.plan/1 document's names and settings. Data Connectors may hold newlines and tabs, and their
+    definitions (code) may start or end with spaces; values that may hold credentials are not shown."""
     out: list[tuple[str | None, str]] = []
     name = (doc.get("plan") or {}).get("name") or ""
-    if bad := odd_characters(name):
+    if bad := problems(name):
         out.append((None, f"the plan name {visible(name)!r} contains {', '.join(bad)}"))
     for a in doc.get("applets", []):
-        allow = LINE_BREAKS if a.get("kind") == DATA_CONNECTOR else frozenset()
-        if bad := odd_characters(a["name"]):
+        connector = a.get("kind") == DATA_CONNECTOR
+        allow = LINE_BREAKS if connector else frozenset()
+        if bad := problems(a["name"]):
             out.append((a["name"], f"the applet name {visible(a['name'])!r} contains {', '.join(bad)}"))
         for path, v in _strings({"settings": a.get("settings"), "form": a.get("form")}, ""):
-            if not (bad := odd_characters(v, allow)):
+            if not (bad := problems(v, allow, ends=not connector)):
                 continue
             path = path.split(".", 1)[1] if "." in path else path
-            if allow or SENSITIVE.search(path):
+            if connector or SENSITIVE.search(path):
                 out.append((a["name"], f"{path} contains {', '.join(bad)} (value not shown)"))
             else:
                 out.append((a["name"], f"{path} {visible(v)!r} contains {', '.join(bad)}"))
     return out
 
 
-ADVICE = "it does not equal the same text typed with ordinary spaces: retype it"
+ADVICE = "it does not equal the same text with ordinary spaces only between words: correct it"

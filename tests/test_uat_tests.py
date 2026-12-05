@@ -114,3 +114,64 @@ def test_announcement_settings_when_and_questions():
     busy = next(t for t in b.cases if "queue full" in t.title)
     assert any('Listened in French: "All busy."' in (s[3] or "") for s in busy.steps)
     assert b.questions[-1]["topic"] == "T"
+
+
+def transfer_and_callback_source() -> u.Source:
+    plan = {"format": "vccflow.plan/1", "plan": {"name": "P", "initialApplet": "Start"}, "requires": {"schedules": []},
+            "applets": [
+                applet("Start", "SetDataSource", {"NextApplet": "Set Q1"}, DataSources=[{"Key": "Team", "Value": "One"}]),
+                applet("Set Q1", "SetDataSource", {"NextApplet": "Skill1"}, DataSources=[{"Key": "S", "Value": "Skill One"}]),
+                applet("Skill1", "SkillTagger", {"NextApplet": "Q1"}, DynamicSkills=[{"Name": "S"}]),
+                applet("Q1", "ACD", {"App1": "Set Prio"}, BreakoutAvailable="1", MusicDuration="60",
+                       Announcement1Dynamic="zANN A", Groups=[{"Name": "G1", "DisplayId": "1"}]),
+                applet("Check for Transfer", "DataRouter", {"RoutingRules.0": "Set Q2", "DefaultApplet": "Set Q1"},
+                       RoutingRules=[{"LeftHandDataSource": "Q", "RightHandFixedValue": "Two", "DataType": 0,
+                                      "OperatorType": "equals"}]),
+                applet("Set Q2", "SetDataSource", {"NextApplet": "Skill2"}, DataSources=[{"Key": "S", "Value": "Skill Two"}]),
+                applet("Skill2", "SkillTagger", {"NextApplet": "Q2"}, DynamicSkills=[{"Name": "S"}]),
+                applet("Q2", "ACD", {}, Groups=[{"Name": "G2", "DisplayId": "2"}]),
+                applet("Set Prio", "SetDataSource", {"NextApplet": "Menu CB"},
+                       DataSources=[{"Key": "CaseDetails_VonagePriorityManuallySelected", "Value": "$(VoiceCall|VonagePriority__c)"}]),
+                applet("Menu CB", "Menu", {"Choices.1": "Set A", "TimeoutApplet": "Set B"}, TimeoutCount=2, Timeout=5),
+                applet("Set A", "SetDataSource", {"NextApplet": "CORE Function Create Callback Case"},
+                       DataSources=[{"Key": "CaseDetails_Subject", "Value": "Callback A"},
+                                    {"Key": "CaseDetails_VonagePriorityManuallySelected", "Value": "Higher"}]),
+                applet("Set B", "SetDataSource", {"NextApplet": "CORE Function Create Callback Case"},
+                       DataSources=[{"Key": "CaseDetails_Subject", "Value": "Callback B"}]),
+                applet("CORE Function Create Callback Case", "Shim", {}, TargetPlan="CORE Function: Create Callback Case"),
+            ]}
+    design = Design("Page", "P", {}, plan, numbers=[{"address": "33100", "label": "One", "account": "test", "properties": {}}])
+    transfers = [{"page": "Transfer Two", "plan": "Transfer Two", "params": {"Q": "Two", "FlowType": "Transfer"}}]
+    return u.Source(Path("d.vsdx"), "Page", design, {}, [], plan, None, {}, [], transfers)
+
+
+def test_transfers_go_to_their_queue_and_callback_requests_create_a_case():
+    b = u.Builder(transfer_and_callback_source())
+    assert b.transfer_entry == "Check for Transfer"
+    assert b.start["+33100"]["FlowType"] == ""  # only the transfers set it: empty on a direct call
+    b.build()
+    sheets = {t.sheet for t in b.cases}
+    assert {"TransferTo_Two", "Callback_Request"} <= sheets
+    tr = [t for t in b.cases if t.sheet == "TransferTo_Two"]
+    assert [t.title.split(": ", 1)[1] for t in tr] == ["agent of Group G2 (2) available",
+                                                       "agent of Group G2 (2) online but not available",
+                                                       "agent of Group G2 (2) offline"]
+    assert any('Agent1 transfers the call to Interaction Plan "Transfer Two"' in s[0] for s in tr[0].steps)
+    cb = [t for t in b.cases if t.sheet == "Callback_Request"]
+    assert [t.title for t in cb] == [
+        "Callback request from 'Q1', voluntary breakout key 1: option 1, Case 'Callback A'",
+        "Callback request from 'Q1', voluntary breakout key 1: no option (no input), Case 'Callback B'",
+        "Callback request from 'Q1', voluntary breakout key 1: the Case is not created (technical)"]
+    case = next(s for s in cb[1].steps if s[0] == "Check the new Case in Salesforce")[3]
+    assert "- Subject = Callback B" in case and "- Priority = the priority of the call (CORE Function: Set Priority Voice)" in case
+    assert any("failure announcement" in (s[3] or "") for s in cb[2].steps)
+
+
+def test_router_rules_in_another_order_are_not_a_difference():
+    rules = [{"LeftHandDataSource": "Q", "RightHandFixedValue": v, "DataType": 0, "OperatorType": "equals"} for v in "AB"]
+    d = {"applets": [applet("R", "DataRouter", {"RoutingRules.0": "X", "RoutingRules.1": "Y"}, RoutingRules=rules)]}
+    live = {"applets": [applet("R", "DataRouter", {"RoutingRules.0": "Y", "RoutingRules.1": "X"},
+                               RoutingRules=list(reversed(rules)))]}
+    assert u.design_differences(d, live, "live") == []
+    live["applets"][0]["next"]["RoutingRules.0"] = "Z"
+    assert [x["topic"] for x in u.design_differences(d, live, "live")] == ["R: rule Q equals B"]

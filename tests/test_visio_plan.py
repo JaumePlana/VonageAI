@@ -727,3 +727,14 @@ def test_an_applet_only_a_start_shape_leads_to_is_not_a_stencil():
     design = d.design()
     assert [x["name"] for x in design.doc["applets"]] == ["Only"]
     assert design.doc["plan"]["initialApplet"] == "Only"
+
+
+def test_spaces_at_the_start_or_end_of_names_and_values_are_found():
+    from vccflow import textcheck
+    doc = {"plan": {"name": "P"}, "applets": [
+        {"name": "Set X", "kind": "Set Data Source",
+         "settings": {"DataSources": [{"Key": "CallbackAnnouncement ", "Value": "$( zANN Path)x.wav"}]}},
+        {"name": "DC", "kind": "Data Connector", "settings": {"ApiInteractionDefinition": "  var x = 1;\n"}}]}
+    assert textcheck.plan_warnings(doc) == [
+        ("Set X", "DataSources[0].Key 'CallbackAnnouncement ' contains a space at the end"),
+        ("Set X", "DataSources[0].Value '$( zANN Path)x.wav' contains a space inside '$( zANN Path)'")]
