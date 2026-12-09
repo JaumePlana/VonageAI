@@ -13,6 +13,8 @@ Goals and background: [CONTEXT.md](CONTEXT.md). Setup and usage: [README.md](REA
 - Shapes crossed out with two lines forming an X (centre inside the X's frame) are left out, with a NOTE (`visio.Page.crossed_out`); in all Viessmann designs only FR's WaitingQueue2b boxes and their comment are.
 - FR Hotline Voice.uat.toml (exports/): the Dispatching queue question says 2a and 2c.
 
+**2026-12-09, later (committed and pushed):** FR UAT sheet regenerated (104 test cases, same numbers as before; testers already work on a copy). Built from the live export with the schedule's two test settings put back to the design (Tuesday 12:15 -> 12:00; defaultTarget Open -> Closed: both test settings in Viessmann-test, the user rolls them back later) in a scratch copy of the export. Change list for the testers' copy: `exports/Tests-Viessmann/FR UAT TestSheet changes 2026-12-09.xlsx` (162 rows in 92 test cases, each with its reason). uat_tests: menu option names from the applets the keys lead to when the menu text has no "For X, press N" (French texts); an empty Case field is written "X empty". 464 tests pass.
+
 ## Before (end of 2026-12-05; committed and pushed)
 
 **Next:** nothing pending from the user. Possible follow-ups, only if the user asks: (1) report the live space findings below to whoever maintains the Viessmann-test plans (the account is read-only for us); (2) the failure announcement text of CORE Function: Create Callback Case (open question in the FR UAT sheet); (3) UAT sheets for other countries' designs with the new VA / callback / transfer sheets. Open with the customer: the French holiday list.

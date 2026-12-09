@@ -731,7 +731,21 @@ class Builder:
         if applet not in self.src.applets:
             return {}
         text = " ".join(t or "" for _, t in (spoken(self.spoken_boxes(applet)) or Spoken()).parts)
-        return {k: v.strip() for v, k in re.findall(r"For ([^,.]+?),?\s+press\s+([0-9*#])", text, re.I)}
+        found = {k: v.strip() for v, k in re.findall(r"For ([^,.]+?),?\s+press\s+([0-9*#])", text, re.I)}
+        return found or self.target_labels(applet)
+
+    def target_labels(self, applet: str) -> dict[str, str]:
+        """Key -> option name from the applets the keys lead to, without the words they all share and the key
+        ("Set IVR Selection 1 Service Gas" -> "Gas"): for a menu whose text does not say "For X, press N" (a
+        French text, FR 2026-12-09)."""
+        nxt = (self.plan.applets.get(applet) or {}).get("next") or {}
+        keys = {k[8:]: t for k, t in nxt.items() if k.startswith("Choices.")}
+        if len(set(keys.values())) < 2:
+            return {}
+        words = {k: [w for w in t.split() if w != k] for k, t in keys.items()}
+        common = set.intersection(*(set(w) for w in words.values()))
+        out = {k: " ".join(x for x in w if x not in common) for k, w in words.items()}
+        return {k: v for k, v in out.items() if v}
 
     # ----- steps
     def call_step(self, number: dict, call: Call | None, data: str = "", who: str = "Caller") -> Step:
@@ -838,7 +852,7 @@ class Builder:
             if not known(v):
                 v = ("the priority of the call (CORE Function: Set Priority Voice)" if "priority" in v.lower()
                      else f"the value of {v}")
-            out.append(f"- {_field_label(label)} = {v}")
+            out.append(f"- {_field_label(label)} empty" if v == "" else f"- {_field_label(label)} = {v}")
         return out
 
     def core_announcement(self, shim: str) -> str:

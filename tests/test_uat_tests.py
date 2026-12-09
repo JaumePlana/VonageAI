@@ -175,3 +175,14 @@ def test_router_rules_in_another_order_are_not_a_difference():
     assert u.design_differences(d, live, "live") == []
     live["applets"][0]["next"]["RoutingRules.0"] = "Z"
     assert [x["topic"] for x in u.design_differences(d, live, "live")] == ["R: rule Q equals B"]
+
+
+def test_option_names_come_from_the_applets_the_keys_lead_to_and_empty_case_fields_are_said_so():
+    b = u.Builder.__new__(u.Builder)
+    b.plan = u.Plan({"plan": {"initialApplet": "M"}, "applets": [
+        {"name": "M", "type": "Menu", "settings": {}, "next": {
+            "Choices.1": "Set IVR Selection 1 SpareParts Order", "Choices.2": "Set IVR Selection 2 SpareParts Offer",
+            "Choices.3": "Set IVR Selection 3 SpareParts FollowUp", "TimeoutApplet": "Set No Option"}}]})
+    assert b.target_labels("M") == {"1": "Order", "2": "Offer", "3": "FollowUp"}
+    assert b.case_fields({"CaseDetails_ExternalRoutingKey": "", "CaseDetails_Subject": "Callback Other"}) == [
+        "- External Routing Key empty", "- Subject = Callback Other"]
