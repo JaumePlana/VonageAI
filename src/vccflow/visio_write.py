@@ -126,6 +126,20 @@ def _router_box(a: dict, gaps: list[str]) -> tuple[str, dict[str, str]]:
     simple = (len(sources) == 1 and routed and sources.pop()[1] in ("equals", "contains", "starts with", "ends with")
               and all(r.get("DataType") == 0 for r in rules))
     sources = {(r.get("LeftHandDataSource"), r.get("OperatorType")) for r in rules}
+    order = list(dict.fromkeys(r.get("LeftHandDataSource") for r in rules))
+    grouped = [r.get("LeftHandDataSource") for r in rules] == [s for s in order for r in rules
+                                                               if r.get("LeftHandDataSource") == s]
+    several = (len(order) > 1 and grouped and routed and len({o for _, o in sources}) == 1
+               and next(iter(sources))[1] in visio_plan.OPERATORS and all(r.get("DataType") == 0 for r in rules)
+               and all(r.get("RightHandFixedValue") and "," not in r["RightHandFixedValue"] and "\n" not in
+                       r["RightHandFixedValue"] for r in rules) and all(s and "," not in s for s in order))
+    if several:  # one line of data source and one of values per data source, in the rules' order (user, 2026-12-09)
+        values = [", ".join(dict.fromkeys(r["RightHandFixedValue"] for r in rules if r["LeftHandDataSource"] == s))
+                  for s in order]
+        for i, r in enumerate(rules):
+            labels[f"RoutingRules.{i}"] = f"{r['LeftHandDataSource']} = {r['RightHandFixedValue']}"
+        operator = next(iter(sources))[1]
+        return "Data Source:\n" + ",\n".join(order) + f"\n{operator}:\n" + ",\n".join(values), labels
     if rules and not simple:  # one rule per line, connectors by rule number
         kinds = {v: k for k, v in visio_plan.DATA_TYPES.items()}
         lines = ["Rules:"]
@@ -675,9 +689,17 @@ def _layout(d: Drawing, doc: dict, blocks: dict[str, dict], by_name: dict[str, d
                 if back in shapes:
                     d.links.append((b["yellow"].id, shapes[back].id, ""))
             continue
+        joined: dict[str, int] = {}  # a Data Router's "X = v" rules to the same applet: one connector, a line each
         for k, target in a.get("next", {}).items():
             if target in shapes and k in b["labels"]:
-                d.links.append((shapes[n].id, shapes[target].id, b["labels"][k]))
+                label = b["labels"][k]
+                if a["type"] == "DataRouter" and " = " in label and target in joined:
+                    i = joined[target]
+                    d.links[i] = (*d.links[i][:2], d.links[i][2] + "\n" + label)
+                    continue
+                if a["type"] == "DataRouter" and " = " in label:
+                    joined[target] = len(d.links)
+                d.links.append((shapes[n].id, shapes[target].id, label))
 
 
 def needed_skills(doc: dict, meta: dict | None = None, numbers: list[dict] | None = None) -> tuple[list[str], list[str]]:

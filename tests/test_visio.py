@@ -157,3 +157,20 @@ def test_an_unlabelled_connector_over_several_labels_takes_the_nearest_applets(t
     applets, notes = visio.page_applets(visio.read_pages(path)[0])
     assert {a.name: a for a in applets}["Queue Offer"].next == [("Queue Length = 15", "Announcer Busy")]
     assert "the label of the nearest applet's, 'Queue FollowUp'" in notes[0]
+
+
+def test_shapes_crossed_out_with_an_x_are_left_out():
+    from xml.etree import ElementTree as ET
+    from vccflow.visio import Shape, _crossed_out
+    v = "http://schemas.microsoft.com/office/visio/2012/main"
+
+    def line(x1, y1, x2, y2):
+        return ET.fromstring(f"<Shape xmlns='{v}'>" + "".join(
+            f"<Cell N='{n}' V='{val}'/>" for n, val in zip(("BeginX", "BeginY", "EndX", "EndY"), (x1, y1, x2, y2)))
+            + "</Shape>")
+    box = ET.fromstring(f"<Shape xmlns='{v}'><Text>Name: WaitingQueue2b</Text></Shape>")
+    shapes = {"1": Shape("1", "Name: WaitingQueue2b", None, 5, 5, 2, 1), "2": Shape("2", "", None, 5, 5, 4, 0),
+              "3": Shape("3", "", None, 5, 5, 4, 0), "4": Shape("4", "Name: WaitingQueue2a", None, 5, 9, 2, 1),
+              "5": Shape("5", "", None, 20, 5, 4, 0)}
+    cells = {"1": box, "2": line(3, 4, 7, 6), "3": line(3, 6, 7, 4), "4": box, "5": line(18, 4, 22, 6)}
+    assert sorted(_crossed_out(shapes, cells)) == ["1", "2", "3"]  # a lone line crosses nothing out

@@ -248,3 +248,23 @@ def test_every_applet_is_below_all_that_lead_to_it_and_only_loops_point_up():
     row = {n: i for i, layer in enumerate(rows) for n in layer}
     assert row["End"] > row["Long 2"] > row["Long 1"] > row["Menu"] > row["Start"]  # "End" below the long way
     assert row["End"] > row["Short"]
+
+
+def test_a_router_with_several_data_sources_is_drawn_with_a_line_of_values_each_and_reads_back(tmp_path):
+    rule = lambda s, v: {"LeftHandDataSource": s, "RightHandFixedValue": v, "RightHandFixedBooleanValue": None,
+                         "DataType": 0, "OperatorType": "equals"}
+    doc = {"format": "vccflow.plan/1", "plan": {"name": "Two Sources", "initialApplet": "DR Check"}, "applets": [
+        {"name": "DR Check", "type": "DataRouter",
+         "next": {"RoutingRules.0": "Set A", "RoutingRules.1": "Set A", "RoutingRules.2": "Set B", "DefaultApplet": "Set B"},
+         "settings": {"RoutingRules": [rule("FlowType", "Transfer"), rule("Team", "FR Dispatching"),
+                                       rule("Team", "FR Service")]}},
+        {"name": "Set A", "type": "SetDataSource", "next": {}, "settings": {"DataSources": [{"Key": "X", "Value": "1"}]}},
+        {"name": "Set B", "type": "SetDataSource", "next": {}, "settings": {"DataSources": [{"Key": "X", "Value": "2"}]}},
+    ]}
+    d = visio_write.draw(doc, {})
+    assert d.gaps == [] or all("DR Check" not in g for g in d.gaps)
+    labels = [label for _, _, label in d.links if "=" in label]
+    assert labels == ["FlowType = Transfer\nTeam = FR Dispatching", "Team = FR Service"]
+    out = tmp_path / "two.vsdx"
+    visio_write.write(d, template(tmp_path / "t.vsdx"), out)
+    assert visio_write.round_trip(doc, out, "Two Sources") == []

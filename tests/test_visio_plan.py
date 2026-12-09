@@ -738,3 +738,44 @@ def test_spaces_at_the_start_or_end_of_names_and_values_are_found():
     assert textcheck.plan_warnings(doc) == [
         ("Set X", "DataSources[0].Key 'CallbackAnnouncement ' contains a space at the end"),
         ("Set X", "DataSources[0].Value '$( zANN Path)x.wav' contains a space inside '$( zANN Path)'")]
+
+
+def test_a_router_box_with_several_data_sources_gives_a_line_of_values_each_and_the_rules_order():
+    d = Drawing()
+    r = d.applet("DataRouter", "Check FlowType and Team", 0, 0,
+                 "Data Source:\nFlowType,\nTeam\nEquals:\nTransfer,\nFR Dispatching")
+    skill = d.applet("SetDataSource", "Set Skill", 10, 0, "Data Source | Value\nX | 1")
+    case = d.applet("SetDataSource", "Set Case", 20, 0, "Data Source | Value\nX | 2")
+    d.link(r, case, "Default")
+    d.link(r, skill, "Team = FR Dispatching\nFlowType = Transfer")  # one connector, a rule per line
+    router = by_name(d.design())["Check FlowType and Team"]
+    assert [(x["LeftHandDataSource"], x["OperatorType"], x["RightHandFixedValue"])
+            for x in router["settings"]["RoutingRules"]] == [("FlowType", "equals", "Transfer"),
+                                                              ("Team", "equals", "FR Dispatching")]
+    assert router["next"] == {"DefaultApplet": "Set Case", "RoutingRules.0": "Set Skill", "RoutingRules.1": "Set Skill"}
+
+
+def test_a_router_takes_the_order_of_the_values_in_its_box_not_of_its_connectors():
+    d = Drawing()
+    r = d.applet("DataRouter", "Check Queue", 0, 0,
+                 "Data Source:\nQueueNameForOmni\nEquals:\nQueue Gas\nQueue HeatPumpVoice\nQueue Oil")
+    targets = {n: d.applet("SetDataSource", f"Set {n}", 10 * i + 10, 0, f"Data Source | Value\nX | {i}")
+               for i, n in enumerate(("Oil", "HeatPump", "Gas", "Solar"))}
+    d.link(r, targets["Oil"], "Queue Oil")
+    d.link(r, targets["Solar"], "Queue Solar")
+    d.link(r, targets["HeatPump"], "Queue HeatPump Voice")
+    d.link(r, targets["Gas"], "Queue Gas\nDefault")
+    design = d.design()
+    router = by_name(design)["Check Queue"]
+    assert [x["RightHandFixedValue"] for x in router["settings"]["RoutingRules"]] == [
+        "Queue Gas", "Queue HeatPump Voice", "Queue Oil", "Queue Solar"]
+    assert router["next"] == {"RoutingRules.0": "Set Gas", "RoutingRules.1": "Set HeatPump", "RoutingRules.2": "Set Oil",
+                              "RoutingRules.3": "Set Solar", "DefaultApplet": "Set Gas"}
+    assert ("'Check Queue': the box lists 'Queue HeatPumpVoice', the connector 'Queue HeatPump Voice': the connector's "
+            "value is used") in design.notes
+    assert "'Check Queue': connector values the box does not list, ruled after its values: 'Queue Solar'" in design.notes
+
+
+def test_empty_variable_sets_an_empty_value():
+    assert visio_plan.table_rows("Data Source | Value\nA | empty variable\nB | <empty>\nC | x")[0] == [
+        ("A", ""), ("B", ""), ("C", "x")]

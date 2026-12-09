@@ -111,6 +111,10 @@ def _clean(v: str) -> str:
     return re.sub(r"\s+", " ", v).strip()
 
 
+# A value written as one of these is set empty ("CaseDetails_ExternalRoutingKey | empty variable", FR 2026-12-09).
+EMPTY_VALUES = ("<empty>", "empty variable")
+
+
 def table_rows(text: str) -> tuple[list[tuple[str, str]], list[str]]:
     """The rows of a "Data Source | Value" box, and its lines that are not rows."""
     rows, other = [], []
@@ -121,7 +125,7 @@ def table_rows(text: str) -> tuple[list[tuple[str, str]], list[str]]:
         parts = ROW_SEPARATOR.split(line, maxsplit=1)
         if len(parts) == 2 and parts[0]:
             value = _clean(parts[1])
-            rows.append((_clean(parts[0]), "" if value.lower() == "<empty>" else value))
+            rows.append((_clean(parts[0]), "" if value.lower() in EMPTY_VALUES else value))
         else:
             other.append(line)
     return rows, other
@@ -517,28 +521,68 @@ def _numbered_rules(ctx: _Context, a: Applet) -> tuple[dict, dict] | None:
     return {"RoutingRules": rules}, nxt
 
 
+OPERATORS = ("equals", "contains", "starts with", "ends with")
+
+
+def _router_box(text: str) -> tuple[list[str], str, list[list[str]]] | None:
+    """(data sources, operator, values of each data source) from a box "Data Source: / X / Equals: / a, b, c".
+    Several data sources, one per line, take one line of values each, in the same order (user, 2026-12-09:
+    "Data Source: / FlowType, / Team / Equals: / Transfer, / FR Dispatching"); one data source takes all the
+    values. The order of the values is the order of the rules."""
+    lines = _lines(text)
+    head = next((i for i, l in enumerate(lines) if re.match(r"^Data Source:", l, re.I)), None)
+    if head is None:
+        return None
+    op = next((i for i in range(head, len(lines))
+               if re.fullmatch(rf"(?:.*?\s)?({'|'.join(OPERATORS)})\s*:\s*(.*)", lines[i], re.I)), None)
+    if op is None:
+        return None
+    m = re.fullmatch(rf"(.*?)\s*\b({'|'.join(OPERATORS)})\s*:\s*(.*)", lines[op], re.I)
+    first = re.sub(r"^Data Source:\s*", "", lines[head], flags=re.I)
+    source_lines = ([first] if first else []) + lines[head + 1:op] + ([m.group(1)] if m.group(1) and op != head else [])
+    if op == head:  # all on one line: "Data Source: X equals: a, b"
+        source_lines = [re.sub(r"^Data Source:\s*", "", m.group(1), flags=re.I)]
+    sources = [x for line in source_lines for x in (v.strip() for v in line.split(",")) if x]
+    value_lines = ([m.group(3)] if m.group(3) else []) + lines[op + 1:]
+    split = [[v.strip() for v in line.split(",") if v.strip()] for line in value_lines]
+    if len(sources) > 1 and len(split) == len(sources):
+        values = split
+    else:
+        values = [[v for line in split for v in line]] + [[] for _ in sources[1:]]
+    return sources, m.group(2).lower(), values
+
+
+def _squeeze(v: str) -> str:
+    return re.sub(r"\s+", "", v).casefold()
+
+
 def data_router(ctx: _Context, a: Applet) -> tuple[dict, dict]:
     numbered = _numbered_rules(ctx, a)
     if numbered is not None:
         return numbered
-    text = "\n".join(a.details)
-    m = re.search(r"Data Source:\s*(.+?)\s*(equals|contains|starts with|ends with)\s*:", text.replace("\n", " "), re.I)
+    box = _router_box("\n".join(a.details))
     labels = [(l.strip(), t) for l, t in a.next]
     values = _sds_values(ctx)
-    if m:
-        source, operator = m.group(1).strip(), m.group(2).lower()
+    box_values: list[list[str]] = []
+    if box and box[0]:
+        sources, operator, box_values = box
+        if len(sources) > 1 and not all(box_values):
+            ctx.todo(a, f"its box names {len(sources)} data sources but not one line of values for each: the "
+                        "rules follow the connectors")
     else:
         wanted = {re.sub(r"\s+Default$", "", l, flags=re.I) for l, _ in labels if l.lower() != "default"}
         scored = sorted(((len(wanted & v), k) for k, v in values.items()), reverse=True)
         if scored and scored[0][0] and scored[0][0] * 2 >= len(wanted):
-            source, operator = scored[0][1], "equals"
-            ctx.note(a, f"no box gives its data source: '{source}', the data source the plan sets to the values on "
-                        f"its connectors ({scored[0][0]} of {len(wanted)})")
+            sources, operator = [scored[0][1]], "equals"
+            ctx.note(a, f"no box gives its data source: '{sources[0]}', the data source the plan sets to the values "
+                        f"on its connectors ({scored[0][0]} of {len(wanted)})")
         else:
-            source, operator = "", "equals"
+            sources, operator = [""], "equals"
             ctx.todo(a, "no box gives the data source it compares, and none the plan sets matches its connectors: "
                         "rules saved without a data source")
-    rules, nxt = [], {}
+    by_name = {s.casefold(): s for s in sources}
+    found = []  # (data source, value, target), in the connectors' order
+    nxt = {}
     for label, target in labels:
         if label.lower() == "default":
             nxt["DefaultApplet"] = target
@@ -546,9 +590,35 @@ def data_router(ctx: _Context, a: Applet) -> tuple[dict, dict]:
         if not label:
             ctx.todo(a, f"connector to '{target}' has no value: not set")
             continue
-        value = re.sub(r"\s+Default$", "", label, flags=re.I)
-        if value != label:
-            nxt["DefaultApplet"] = target
+        for part in _lines(label):  # one rule per line: "FlowType = Transfer" / "Team = FR Dispatching"
+            if part.lower() == "default":  # "Queue FR Service Gas Voice / Default"
+                nxt["DefaultApplet"] = target
+                continue
+            value = re.sub(r"\s+Default$", "", part, flags=re.I)
+            if value != part:
+                nxt["DefaultApplet"] = target
+            named = re.fullmatch(r"(.+?)\s*=\s*(.+)", value)
+            if named and named.group(1).strip().casefold() in by_name:
+                source, value = by_name[named.group(1).strip().casefold()], named.group(2).strip()
+            else:
+                source = next((s for s, vs in zip(sources, box_values)
+                               if _squeeze(value) in {_squeeze(v) for v in vs}), sources[0])
+            found.append((source, value, target))
+    # The rules in the order of the box's values (user, 2026-12-09), then those the box does not list.
+    order = {(s, _squeeze(v)): i for i, (s, v) in enumerate((s, v) for s, vs in zip(sources, box_values) for v in vs)}
+    for s, vs in zip(sources, box_values):
+        given = {_squeeze(v): v for x, v, _ in found if x == s}
+        for v in vs:
+            if _squeeze(v) in given and given[_squeeze(v)] != v:
+                ctx.note(a, f"the box lists '{v}', the connector '{given[_squeeze(v)]}': the connector's value is used")
+            elif _squeeze(v) not in given and box_values and any(box_values):
+                ctx.todo(a, f"the box lists {s} {operator} '{v}', but no connector has that value: no rule")
+    late = [f"'{v}'" for s, v, _ in found if (s, _squeeze(v)) not in order]
+    if late and order:
+        ctx.note(a, f"connector values the box does not list, ruled after its values: {', '.join(late)}")
+    found.sort(key=lambda r: order.get((r[0], _squeeze(r[1])), len(order)))
+    rules = []
+    for source, value, target in found:
         boolean = value.lower() in ("true", "false")
         nxt[f"RoutingRules.{len(rules)}"] = target
         rules.append({"LeftHandDataSource": source, "RightHandFixedValue": "" if boolean else value,

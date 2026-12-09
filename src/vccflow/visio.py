@@ -93,6 +93,7 @@ class Page:
     shapes: dict[str, Shape]
     connectors: list[tuple[str | None, str | None, str]]  # (from shape id, to shape id, label)
     connector_ends: list[tuple[float, float] | None] = field(default_factory=list)  # where each one ends
+    crossed_out: list[str] = field(default_factory=list)  # texts of the shapes crossed out with an X, left out
 
 
 def _text(shape: ET.Element) -> str:
@@ -149,6 +150,43 @@ def _shapes(parent: ET.Element, masters: dict, dx: float = 0.0, dy: float = 0.0)
         yield from _shapes(s, masters, x - _num(s, "LocPinX"), y - _num(s, "LocPinY"))
 
 
+def _line(el: ET.Element) -> tuple[float, float, float, float] | None:
+    """A drawn line (1-D shape without text): its begin and end points."""
+    pts = [_cell(el, c) for c in ("BeginX", "BeginY", "EndX", "EndY")]
+    if None in pts or _text(el):
+        return None
+    return tuple(float(v) for v in pts)  # type: ignore[return-value]
+
+
+def _crosses(a: tuple, b: tuple) -> bool:
+    """Whether two segments cross."""
+    def side(p, q, r):
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    p1, p2, q1, q2 = a[:2], a[2:], b[:2], b[2:]
+    return side(p1, p2, q1) * side(p1, p2, q2) < 0 and side(q1, q2, p1) * side(q1, q2, p2) < 0
+
+
+def _crossed_out(shapes: dict[str, Shape], cells: dict[str, ET.Element]) -> list[str]:
+    """The shapes with text crossed out by two lines forming an X over them (user, 2026-12-09: the FR design's
+    "Queue Announcements / Name: WaitingQueue2b" is crossed out: not needed), and the two lines: a shape is
+    crossed out when its centre lies inside the X's frame."""
+    lines = {i: seg for i, el in cells.items() if i in shapes and (seg := _line(el)) is not None}
+    out: list[str] = []
+    ids = list(lines)
+    for n, i in enumerate(ids):
+        for j in ids[n + 1:]:
+            a, b = lines[i], lines[j]
+            if not _crosses(a, b):
+                continue
+            xs, ys = (a[0], a[2], b[0], b[2]), (a[1], a[3], b[1], b[3])
+            for sid, s in shapes.items():
+                if (sid not in lines and s.text and sid not in out
+                        and min(xs) <= s.x <= max(xs) and min(ys) <= s.y <= max(ys)):
+                    out.append(sid)
+            out += [x for x in (i, j) if x not in out]
+    return out
+
+
 def read_pages(path: Path) -> list[Page]:
     """Every page of a .vsdx: its shapes and its connectors with their labels."""
     with zipfile.ZipFile(path) as z:
@@ -174,7 +212,9 @@ def read_pages(path: Path) -> list[Page]:
                 end_points.append((float(x), float(y)) if x is not None and y is not None else None)
             for cid in ends:  # a connector is not a shape of the design
                 shapes.pop(cid, None)
-            out.append(Page(pg.get("Name") or pg.get("NameU"), shapes, connectors, end_points))
+            crossed = _crossed_out(shapes, cells)
+            out.append(Page(pg.get("Name") or pg.get("NameU"), shapes, connectors, end_points,
+                            [shapes.pop(i).text for i in crossed]))
     return out
 
 
@@ -300,6 +340,9 @@ def page_applets(page: Page, colours: dict[str, str] = VIESSMANN_COLOURS,
     """The applets a page designs, with their connections by name and their detail boxes; and the notes
     about what could not be read (unknown colours, connectors to nothing, duplicate names)."""
     notes: list[str] = []
+    for text in page.crossed_out:
+        if text:
+            notes.append(f"crossed out, left out: '{' / '.join(text.splitlines())[:80]}'")
     applets: dict[str, Applet] = {}
     by_shape: dict[str, Applet] = {}
     targets: dict[str, Shape] = {}

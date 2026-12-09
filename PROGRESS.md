@@ -2,7 +2,18 @@
 
 Goals and background: [CONTEXT.md](CONTEXT.md). Setup and usage: [README.md](README.md).
 
-## Resume here (end of 2026-12-05; committed and pushed)
+## Resume here (2026-12-09; committed and pushed)
+
+**2026-12-09:** the updated FR design (file dated 2026-12-09 17:27) vs Viessmann-test (read-only), with `visio-to-plan` + `export-plan` + `compare-exports`: the 9 FR Transfer plans match; FR Hotline Voice matches. The WaitingQueue2b legend is crossed out with an X in the design (user: not needed; now read as left out, so the Dispatching queue plays 2a then 2c, as VCC). The live schedule "FR OT + Holidays" has Tuesday 08:00-12:15 (design 12:00): for testing, the user rolls it back later (not a finding). Expected leftovers: music file/duration, VA credentials and mappings, JavaScriptDataConnectorSaveFixes. vccflow changes (462 tests pass):
+- Data Router box with several data sources (user): "Data Source: / FlowType, / Team / Equals: / Transfer, / FR Dispatching": one line of values per data source; connector label "FlowType = Transfer\nTeam = FR Dispatching": one rule per line, to the same applet. "Default" on its own line of a label is the default.
+- The rules follow the order of the box's values (user), connector values the box lacks come after (note); a box value that differs from the connector only in spaces ("HeatPumpVoice") is noted, the connector's value used.
+- `compare-exports`/`compare-plans`: the same Data Router rules in another order are a NOTE when no call can match two rules that go to different applets (equals on the same data source with different values, or the same target); otherwise a difference.
+- `plan-to-visio` draws such routers in the new box format, rules to the same applet on one connector (round trip tested).
+- A Set Data Source value "empty variable" (as "<empty>") is an empty value.
+- Shapes crossed out with two lines forming an X (centre inside the X's frame) are left out, with a NOTE (`visio.Page.crossed_out`); in all Viessmann designs only FR's WaitingQueue2b boxes and their comment are.
+- FR Hotline Voice.uat.toml (exports/): the Dispatching queue question says 2a and 2c.
+
+## Before (end of 2026-12-05; committed and pushed)
 
 **Next:** nothing pending from the user. Possible follow-ups, only if the user asks: (1) report the live space findings below to whoever maintains the Viessmann-test plans (the account is read-only for us); (2) the failure announcement text of CORE Function: Create Callback Case (open question in the FR UAT sheet); (3) UAT sheets for other countries' designs with the new VA / callback / transfer sheets. Open with the customer: the French holiday list.
 

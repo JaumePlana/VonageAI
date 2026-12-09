@@ -250,3 +250,28 @@ def test_a_non_breaking_space_is_a_problem_not_a_difference():
         return doc
     report = compare_docs(sds("Queue FR Service HeatPump Voice"), sds("Queue FR Service HeatPump\xa0Voice"))
     assert report["differences"] == [] and len(report["problems"]) == 1
+
+
+def _router(rules, targets, default="D"):
+    return {"name": "R", "kind": "Data Router", "type": "DataRouter",
+            "settings": {"RoutingRules": [{"LeftHandDataSource": s, "RightHandFixedValue": v, "RightHandFixedBooleanValue": None,
+                                           "DataType": 0, "OperatorType": op} for s, op, v in rules]},
+            "next": {**{f"RoutingRules.{i}": t for i, t in enumerate(targets)}, "DefaultApplet": default}}
+
+
+def test_router_rules_in_another_order_that_routes_the_same_are_a_note():
+    # Q = b before Q = a (never both), T = x before Q = b (both go to B).
+    a = plan(applets=[_router([("Q", "equals", "b"), ("Q", "equals", "a"), ("T", "equals", "x")], ["B", "A", "B"])])
+    b = plan(applets=[_router([("Q", "equals", "a"), ("T", "equals", "x"), ("Q", "equals", "b")], ["A", "B", "B"])])
+    report = compare_docs(a, b)
+    assert report["differences"] == []
+    assert any("same rules in another order" in n for n in report["notes"])
+
+
+def test_router_rules_in_an_order_that_changes_the_routing_are_a_difference():
+    a = plan(applets=[_router([("Q", "contains", "a"), ("Q", "contains", "ab")], ["A", "B"])])
+    b = plan(applets=[_router([("Q", "contains", "ab"), ("Q", "contains", "a")], ["B", "A"])])
+    assert compare_docs(a, b)["differences"]
+    c = plan(applets=[_router([("Q", "equals", "a"), ("T", "equals", "x")], ["A", "B"])])
+    d = plan(applets=[_router([("T", "equals", "x"), ("Q", "equals", "a")], ["B", "A"])])
+    assert compare_docs(c, d)["differences"]  # a call can have Q = a and T = x

@@ -193,6 +193,36 @@ def _outbound_clid_findings(source: dict, target: dict, report: dict) -> None:
         report["differences"].append(text)
 
 
+def _router_rules(a: dict) -> list[tuple[str, str]]:
+    """A Data Router's rules, each as (rule, where it goes), in order."""
+    rules = (a.get("settings") or {}).get("RoutingRules") or []
+    nxt = a.get("next") or {}
+    return [(json.dumps(r, sort_keys=True), nxt.get(f"RoutingRules.{i}", "")) for i, r in enumerate(rules)]
+
+
+def _exclusive(x: tuple[str, str], y: tuple[str, str]) -> bool:
+    """Whether two rules never both match a call, or go to the same applet: their order does not matter."""
+    if x[1] == y[1]:
+        return True
+    a, b = json.loads(x[0]), json.loads(y[0])
+    return (a.get("OperatorType") == b.get("OperatorType") == "equals"
+            and a.get("LeftHandDataSource") == b.get("LeftHandDataSource")
+            and (a.get("RightHandFixedValue"), a.get("RightHandFixedBooleanValue"))
+            != (b.get("RightHandFixedValue"), b.get("RightHandFixedBooleanValue")))
+
+
+def _reordered_rules(a: dict, b: dict) -> bool:
+    """Whether two Data Routers have the same rules, to the same applets, in an order that changes nothing: a
+    design's box gives the order (user, 2026-12-09), VCC keeps the one they were saved in."""
+    x, y = _router_rules(a), _router_rules(b)
+    if x == y or sorted(x) != sorted(y):
+        return False
+    pos = {r: i for i, r in enumerate(y)}
+    if len(pos) != len(y):
+        return False
+    return all(_exclusive(r, q) for i, r in enumerate(x) for q in x[i + 1:] if pos[r] > pos[q])
+
+
 def compare_docs(source: dict, target: dict) -> dict:
     """Return {"differences": [...], "problems": [...], "notes": [...]} for two read_plan() documents."""
     report: dict[str, list[str]] = {"differences": [], "problems": [], "notes": []}
@@ -220,6 +250,12 @@ def compare_docs(source: dict, target: dict) -> dict:
             diffs.append(_about(name, None, f"applet type: source {kind} | target {b.get('kind')}"))
             continue
         an, bn = a.get("next", {}), b.get("next", {})
+        reordered = a.get("type") == b.get("type") == export.DATA_ROUTER and _reordered_rules(a, b)
+        if reordered:
+            report["notes"].append(_about(name, kind, "has the same rules in another order; no call can match two "
+                                                      "rules that go to different applets, so it routes the same"))
+            an = {k: v for k, v in an.items() if not k.startswith("RoutingRules.")}
+            bn = {k: v for k, v in bn.items() if not k.startswith("RoutingRules.")}
         for key in sorted(set(an) | set(bn)):
             if key not in bn:
                 diffs.append(_about(name, kind, f"path {key} is missing in the target (source goes to '{an[key]}')"))
@@ -254,6 +290,9 @@ def compare_docs(source: dict, target: dict) -> dict:
                 _skill_findings(name, kind, sa, sb, report)
                 sa = {k: v for k, v in sa.items() if k not in SKILL_LISTS}
                 sb = {k: v for k, v in sb.items() if k not in SKILL_LISTS}
+            if reordered:
+                sa = {k: v for k, v in sa.items() if k != "RoutingRules"}
+                sb = {k: v for k, v in sb.items() if k != "RoutingRules"}
             _setting_findings(name, kind, sa, sb, report)
         am = {m["property"]: m for m in a.get("media", [])}
         bm = {m["property"]: m for m in b.get("media", [])}
