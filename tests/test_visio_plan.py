@@ -779,3 +779,77 @@ def test_a_router_takes_the_order_of_the_values_in_its_box_not_of_its_connectors
 def test_empty_variable_sets_an_empty_value():
     assert visio_plan.table_rows("Data Source | Value\nA | empty variable\nB | <empty>\nC | x")[0] == [
         ("A", ""), ("B", ""), ("C", "x")]
+
+
+def _connector(box):
+    d = Drawing()
+    dc = d.applet("DataRetriever", "DC", 0, 0, box)
+    ok = d.applet("SetDataSource", "Set OK", 10, 0, "Data Source | Value\nX | 1")
+    bad = d.applet("SetDataSource", "Set Bad", 20, 0, "Data Source | Value\nX | 2")
+    d.link(dc, ok, "Success")
+    d.link(dc, bad, "Failure")
+    design = d.design()
+    return by_name(design)["DC"], design
+
+
+def test_a_salesforce_get_box_by_api_names_or_by_labels():
+    api, _ = _connector("Data Connector: Salesforce GET\nObject: Case\nRetrieve multiple records: No\n"
+                        "Match: Id = $(ExternalId)\nFields to Retrieve:\nOwnerId\nCaseNumber\nLastAgent__c")
+    s = api["settings"]
+    assert (s["Action"], s["MatchObjectName"], s["ResponseItems"]) == (
+        "GetSalesforceData", "Case", ["Case|CaseNumber", "Case|LastAgent__c", "Case|OwnerId"])
+    assert s["CrmRetrievalViewModel"] == {"MatchBy": "Data Source", "MatchDataSource": "ExternalId",
+                                          "FieldToMatch": "Case|Id", "MaxRecords": None, "UseRawSoql": False, "Soql": None}
+    assert api["next"] == {"NextApplet": "Set OK", "NextAppletInterfaceFailure": "Set Bad"}
+    labels, design = _connector("Data Connector: Salesforce GetSalesforceData\nRetrieve multiple records: No\n"
+                                "Object: Group\nMatch: Group ID = Case|Owner ID\nFields to Retrieve:\nDeveloper Name\n"
+                                "Last Agent")
+    s = labels["settings"]
+    assert s["ResponseItems"] == ["Group|DeveloperName", "Group|LastAgent__c"]
+    assert (s["CrmRetrievalViewModel"]["FieldToMatch"], s["CrmRetrievalViewModel"]["MatchDataSource"]) == (
+        "Group|Id", "Case|OwnerId")
+    assert any("Salesforce API names from the design's labels" in n and "'Developer Name' -> Group|DeveloperName" in n
+               for n in design.notes)
+
+
+def test_a_salesforce_create_or_update_box_pairs_fields_with_data_sources_with_or_without_brackets():
+    dc, _ = _connector("Data Connector: Salesforce CREATE\nObject: Case\nFields:\nSubject | $(CaseDetails_Subject)\n"
+                       "Origin | InputChannel")
+    s = dc["settings"]
+    assert (s["Action"], s["ResponseItems"]) == ("CreateSalesforceObject", ["Case|Id"])
+    assert s["CrmCreationViewModel"]["CrmObjectParameters"] == [
+        {"DataSourceType": 0, "CrmField": "Case|Origin", "Value": "InputChannel"},
+        {"DataSourceType": 0, "CrmField": "Case|Subject", "Value": "CaseDetails_Subject"}]
+    dc, _ = _connector("Data Connector: Salesforce UPDATE\nObject: Case\nMatch: Id = $(Case|Id)\nFields:\n"
+                       "PersonalQueueVonageAgentId__c | Empty String")
+    assert dc["settings"]["Action"] == "UpdateSalesforceObject"
+    assert dc["settings"]["CrmCreationViewModel"]["CrmObjectParameters"] == [
+        {"DataSourceType": 0, "CrmField": "Case|Id", "Value": "Case|Id"},
+        {"DataSourceType": 0, "CrmField": "Case|PersonalQueueVonageAgentId__c", "Value": "Empty String"}]
+
+
+def test_vccs_friendly_data_source_names_become_key_names():
+    dc, design = _connector("Data Connector: Salesforce GetSalesforceData\nObject: Case\nMatch: Case ID = External ID\n"
+                            "Fields to Retrieve:\nCase Number")
+    assert dc["settings"]["CrmRetrievalViewModel"]["MatchDataSource"] == "ExternalId"
+    assert any("'External ID' -> ExternalId" in n for n in design.notes)
+    assert visio_plan.key_name("Call Guid") == "CallGuid" and visio_plan.key_name("Team") == "Team"
+
+
+def test_an_accounts_data_source_names_resolve_friendly_names_and_salesforce_labels():
+    d = Drawing()
+    dc = d.applet("DataRetriever", "DC", 0, 0, "Data Connector: Salesforce GetSalesforceData\nObject: Case\n"
+                  "Match: Case ID = Ext Key\nFields to Retrieve:\nCase Number\nLast Agent\nService Type")
+    ok = d.applet("SetDataSource", "Set OK", 10, 0, "Data Source | Value\nX | 1")
+    d.link(dc, ok, "Success")
+    page = Page("FR Hotline Voice", d.shapes, d.connectors)
+    applets, notes = visio.page_applets(page)
+    names = {"MyExternalKey": "Ext Key", "Case|CaseNumber": "Case Number", "Case|Last_Agent_Name__c": "Case|Last Agent",
+             "Case|Id": "Case ID"}
+    design = visio_plan.convert(page, applets, notes, names)
+    s = by_name(design)["DC"]["settings"]
+    # The account's names first; a label it does not know by the built-in rules (noted).
+    assert s["ResponseItems"] == ["Case|CaseNumber", "Case|Last_Agent_Name__c", "Case|ServiceType__c"]
+    assert s["CrmRetrievalViewModel"]["MatchDataSource"] == "MyExternalKey"
+    assert any("'Service Type' -> Case|ServiceType__c" in n and "Last Agent" not in n for n in design.notes)
+    assert visio_plan.key_name("Ext Key") == "Ext Key"  # only while converting for that account

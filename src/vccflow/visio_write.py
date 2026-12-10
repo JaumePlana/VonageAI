@@ -237,15 +237,6 @@ def _schedule(a: dict, doc: dict, gaps: list[str]) -> tuple[str, str]:
     return "\n".join(lines), holidays
 
 
-def _sf_label(field_name: str) -> str:
-    """As the designs write fields: the record ID "VoiceCall|VoiceCall ID", a custom field without "__c", a
-    standard field marked "(standard field)"."""
-    obj, _, name = field_name.partition("|")
-    if name == "Id":
-        return f"{obj}|{obj} ID"
-    return f"{obj}|{name[:-3]}" if name.endswith("__c") else f"{obj}|{name} (standard field)"
-
-
 def _data_connector(a: dict, gaps: list[str]) -> str:
     s = a["settings"]
     retrieval = s.get("CrmRetrievalViewModel") or {}
@@ -255,15 +246,27 @@ def _data_connector(a: dict, gaps: list[str]) -> str:
         gaps.append(f"'{a['name']}': {s.get('DataProvider')} Data Connector drawn without its definition, which may hold "
                     "credentials: configure it in the portal after importing")
         return f"Data Connector: {s.get('DataProvider')} (definition not drawn)"
+    obj = s.get("MatchObjectName") or ""
+
+    def field(name: str) -> str:  # the object's own fields without "<Object>|"
+        return name[len(obj) + 1:] if obj and str(name).startswith(f"{obj}|") else str(name)
+
+    # API names, data sources as $(name) (user, 2026-12-11).
+    if s.get("DataProvider") == "Salesforce" and s.get("Action") == "GetSalesforceData" and \
+            retrieval.get("MatchBy") == "Data Source":
+        many = f"Yes (maximum {retrieval['MaxRecords']})" if retrieval.get("MaxRecords") else "No"
+        return "\n".join(["Data Connector: Salesforce GET", f"Object: {obj}", f"Retrieve multiple records: {many}",
+                          f"Match: {field(retrieval.get('FieldToMatch') or '')} = $({retrieval.get('MatchDataSource')})",
+                          "Fields to Retrieve:"] + [field(f) for f in s.get("ResponseItems") or []])
     if s.get("DataProvider") == "Salesforce" and s.get("Action") in ("UpdateSalesforceObject", "CreateSalesforceObject"):
         params = (s.get("CrmCreationViewModel") or {}).get("CrmObjectParameters") or []
-        params = sorted(params, key=lambda p: p.get("CrmField") != f"{s.get('MatchObjectName')}|Id")  # the ID first
-        fields = [_sf_label(p["CrmField"]) for p in params]
-        sources = [_sf_label(p["Value"]) if "|" in str(p.get("Value")) else str(p.get("Value")) for p in params]
+        params = sorted(params, key=lambda p: p.get("CrmField") != f"{obj}|Id")  # the ID first
         verb = "UPDATE" if s.get("Action") == "UpdateSalesforceObject" else "CREATE"
-        return f"{verb}\n" + "\n".join(fields) + "\nSource\n" + "\n".join(sources)
+        return "\n".join([f"Data Connector: Salesforce {verb}", f"Object: {obj}", "Fields:"]
+                          + [f"{field(p['CrmField'])} | $({p.get('Value')})" for p in params])
     gaps.append(f"'{a['name']}': Data Connector {s.get('DataProvider')} {s.get('Action')} is drawn without its settings "
-                "(only Salesforce updates are drawn): configure it in the portal after importing")
+                "(only Salesforce GET by a data source or SOQL, CREATE and UPDATE are drawn): configure it in the portal "
+                "after importing")
     return f"Data Connector: {s.get('DataProvider')} {s.get('Action')}"
 
 

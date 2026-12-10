@@ -383,7 +383,24 @@ def cmd_visio_inspect(args: argparse.Namespace) -> None:
             print(f"  NOTE: {n}")
 
 
-def _design(args: argparse.Namespace) -> "visio_plan.Design":
+def _account_names(args: argparse.Namespace) -> dict[str, str] | None:
+    """The account's data source names (key -> friendly), read-only, to read a design's friendly names and
+    Salesforce labels as the account names them; None (with a warning) without an account or when unreadable."""
+    if not getattr(args, "account", None):
+        return None
+    try:
+        names = PortalClient(load_account(args.account, Path(args.config))).data_source_names()
+    except (PortalError, MissingPortalAccount) as e:
+        print(f"WARNING: the data source names of '{args.account}' could not be read ({e}): the design's labels are "
+              "read by the built-in rules")
+        return None
+    if names:
+        print(f"Data source names of '{args.account}': {len(names)} (friendly names and Salesforce labels are read "
+              "as the account names them)")
+    return names
+
+
+def _design(args: argparse.Namespace, names: dict[str, str] | None = None) -> "visio_plan.Design":
     path = Path(args.file)
     if not path.exists():
         raise ConfigError(f"{path} not found")
@@ -391,7 +408,7 @@ def _design(args: argparse.Namespace) -> "visio_plan.Design":
     if not pages:
         raise ConfigError(f"No page '{args.page}' in {path}")
     applets, notes = visio.page_applets(pages[0])
-    return visio_plan.convert(pages[0], applets, notes)
+    return visio_plan.convert(pages[0], applets, notes, names)
 
 
 def _write_design(design: "visio_plan.Design", out: Path) -> None:
@@ -450,8 +467,9 @@ def _print_design_lists(design: "visio_plan.Design") -> None:
 
 
 def cmd_visio_to_plan(args: argparse.Namespace) -> None:
-    """Convert a design page into plan.json (for import-plan) and design.json, offline."""
-    design = _design(args)
+    """Convert a design page into plan.json (for import-plan) and design.json (offline; with --account, its data
+    source names are read, read-only)."""
+    design = _design(args, _account_names(args))
     out = Path(args.out) if args.out else Path("exports") / "visio" / design.plan_name
     _copy_media(design, Path(args.media), out)
     _write_design(design, out)
@@ -464,7 +482,7 @@ def cmd_visio_import(args: argparse.Namespace) -> None:
     """Create (or complete) an Interaction Plan from a Visio design page in an account."""
     from vccflow.plan_admin import PlanAdmin, merge_properties
 
-    design = _design(args)
+    design = _design(args, _account_names(args))
     account = load_account(args.account, Path(args.config))
     portal = PortalClient(account)
     admin = PlanAdmin(account)
@@ -736,7 +754,7 @@ def cmd_uat_tests(args: argparse.Namespace) -> None:
         doc = json.loads((folder / "plan.json").read_text(encoding="utf-8"))
     settings = uat_tests.load_settings([Path(x) for x in args.settings or []])
     try:
-        src = uat_tests.load(path, args.page, doc, settings)
+        src = uat_tests.load(path, args.page, doc, settings, _account_names(args))
     except ValueError as e:
         raise ConfigError(str(e)) from e
     name = (doc or src.design.doc)["plan"].get("name") or src.design.plan_name
@@ -942,6 +960,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--page", required=True, help="the page to convert")
     p.add_argument("--out", help="output folder (default: exports/visio/<plan name>)")
     p.add_argument("--media", default="Media", help="folder of Silence.wav and Ringing_<RoutingCountry>.wav (default: Media)")
+    p.add_argument("--account", "-a", help="read this account's data source names (read-only) to resolve friendly "
+                                           "names and Salesforce labels")
     p.set_defaults(func=cmd_visio_to_plan)
     p = with_account(sub.add_parser("visio-import", help="create an Interaction Plan from a Visio design page "
                                                          "(writes: plan, data sources, skills, groups, schedules)"))

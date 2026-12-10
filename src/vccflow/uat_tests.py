@@ -213,13 +213,14 @@ def load_settings(paths: list[Path]) -> dict:
     return out
 
 
-def load(vsdx: Path, page_name: str, plan: dict | None, settings: dict) -> Source:
+def load(vsdx: Path, page_name: str, plan: dict | None, settings: dict,
+         names: dict[str, str] | None = None) -> Source:
     every = visio.read_pages(vsdx)
     pages = [p for p in every if p.name == page_name]
     if not pages:
         raise ValueError(f"No page '{page_name}' in {vsdx}")
     applets, notes = visio.page_applets(pages[0])
-    design = visio_plan.convert(pages[0], applets, notes)
+    design = visio_plan.convert(pages[0], applets, notes, names)
     # The IVR flow pictures: those above the first applet of the flow (not the stencil shapes, which may sit
     # higher), under a title that is not the legend's ("LEGENDE UND SHAPE TEMPLATES"; user, 2026-12-05).
     flow, _ = visio_plan.drop_stencil(applets)

@@ -542,7 +542,7 @@ def _router_box(text: str) -> tuple[list[str], str, list[list[str]]] | None:
     source_lines = ([first] if first else []) + lines[head + 1:op] + ([m.group(1)] if m.group(1) and op != head else [])
     if op == head:  # all on one line: "Data Source: X equals: a, b"
         source_lines = [re.sub(r"^Data Source:\s*", "", m.group(1), flags=re.I)]
-    sources = [x for line in source_lines for x in (v.strip() for v in line.split(",")) if x]
+    sources = [key_name(x) for line in source_lines for x in (v.strip() for v in line.split(",")) if x]
     value_lines = ([m.group(3)] if m.group(3) else []) + lines[op + 1:]
     split = [[v.strip() for v in line.split(",") if v.strip()] for line in value_lines]
     if len(sources) > 1 and len(split) == len(sources):
@@ -873,6 +873,193 @@ def _sf_field(label: str) -> tuple[str, str]:
     return obj, re.sub(r"\s+", "", name) + ("" if name.endswith("__c") else "__c")
 
 
+# Standard fields of the objects the designs use: a label naming one of these ("Case Number") is that field,
+# any other label a custom field ("Last Agent" -> LastAgent__c).
+STANDARD_FIELDS = {
+    "Case": {"Id", "CaseNumber", "Subject", "Description", "Status", "Priority", "Origin", "Type", "Reason",
+             "OwnerId", "AccountId", "ContactId", "ParentId", "RecordTypeId", "SuppliedEmail", "SuppliedPhone",
+             "IsClosed", "ClosedDate", "CreatedDate"},
+    "Group": {"Id", "Name", "DeveloperName", "Type", "Email", "OwnerId"},
+    "VoiceCall": {"Id", "Name", "CallType", "FromPhoneNumber", "ToPhoneNumber", "VendorCallKey", "CallStartDateTime",
+                  "CallEndDateTime", "CallDisposition", "RelatedRecordId", "OwnerId"},
+    "Account": {"Id", "Name", "AccountNumber", "Phone", "OwnerId", "RecordTypeId", "Type"},
+    "Contact": {"Id", "Name", "FirstName", "LastName", "Email", "Phone", "MobilePhone", "AccountId", "OwnerId"},
+}
+SF_API_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+SF_ACTIONS = {"GET": "GetSalesforceData", "GETSALESFORCEDATA": "GetSalesforceData",
+              "CREATE": "CreateSalesforceObject", "CREATESALESFORCEOBJECT": "CreateSalesforceObject",
+              "UPDATE": "UpdateSalesforceObject", "UPDATESALESFORCEOBJECT": "UpdateSalesforceObject"}
+
+
+def sf_api_name(obj: str, name: str) -> tuple[str, bool]:
+    """(API name, guessed) of a field written as its API name ("CaseNumber", "LastAgent__c") or as its label
+    (user, 2026-12-11: "Case Number", "Owner ID", "Last Agent"): the object's own "<Object> ID" is Id, a standard
+    field's label its API name, an "X ID" a standard lookup XId, any other label a custom field X__c."""
+    name = name.strip()
+    if _ACCOUNT is not None and (obj.lower(), name.lower()) in _ACCOUNT.fields:  # the account's own name
+        return _ACCOUNT.fields[(obj.lower(), name.lower())], False
+    if SF_API_NAME.match(name) and (name.endswith("__c") or name in STANDARD_FIELDS.get(obj, set())
+                                    or " " not in name and name[:1].isupper()):
+        return name, False
+    squeezed = re.sub(r"\s+", "", name)
+    if squeezed.lower() in (f"{obj}id".lower(), "id"):
+        return "Id", True
+    standard = {f.lower(): f for f in STANDARD_FIELDS.get(obj, set())}
+    if squeezed.lower() in standard:
+        return standard[squeezed.lower()], True
+    if re.search(r"\sID$", name):
+        return squeezed[:-2] + "Id", True
+    return squeezed + "__c", True
+
+
+# VCC's own data sources whose editors show a friendly name instead of the key name (the applet pages'
+# metabaseEntries, KeyName / FriendlyName; user, 2026-12-11: "External ID" is listed for ExternalId). A design
+# copied from what VCC shows may use the friendly name.
+FRIENDLY_DATA_SOURCES = {
+    "Call Guid": "CallGuid", "CLID - Localised": "CLID-Localised", "Dialled Number": "DialledNumber",
+    "Display Name": "DisplayName", "External ID": "ExternalId", "First Agent ID": "FirstAgentId",
+    "Initial Customer Message": "InitialCustomerMessage", "Initial Interaction ID": "InitialInteractionID",
+    "Initiated By": "InitiatedBy", "Interaction Outcome": "InteractionOutcome",
+    "Interaction Start Time": "InteractionStartTime", "Media Type": "MediaType", "Outbound Agent": "OutboundAgent",
+    "Outbound Destination": "OutboundDestination", "Outbound Presented Address": "OutboundPresentedAddress",
+    "Previous Handling Agent ID": "PreviousHandlingAgentId", "Webchat - Customer Email": "WebChatCustomerEmail",
+    "Webchat - Customer Name": "WebChatCustomerName", "Webchat - Customer Phone": "WebChatCustomerPhone",
+}
+_FRIENDLY = {k.lower(): v for k, v in FRIENDLY_DATA_SOURCES.items()}
+
+
+class AccountNames:
+    """An account's data source names, key -> friendly (PortalClient.data_source_names): friendly names back to
+    key names, and the Salesforce fields its Data Connectors retrieve by their labels ("Case|Owner ID" or
+    "Case Number" for Case -> OwnerId, CaseNumber)."""
+
+    def __init__(self, names: dict[str, str]):
+        self.keys = {k.lower(): k for k in names}
+        self.by_friendly: dict[str, str] = {}
+        self.fields: dict[tuple[str, str], str] = {}
+        for key, friendly in names.items():
+            self.by_friendly.setdefault(friendly.strip().lower(), key)
+            obj, sep, field = key.partition("|")
+            if sep and field:
+                label = friendly.split("|", 1)[1] if friendly.startswith(f"{obj}|") else friendly
+                self.fields.setdefault((obj.lower(), label.strip().lower()), field)
+                self.fields.setdefault((obj.lower(), field.lower()), field)
+
+
+_ACCOUNT: AccountNames | None = None  # set by convert() for the account a design is read for
+
+
+def key_name(name: str) -> str:
+    """The key name of a data source written as VCC's friendly name ("External ID" -> ExternalId): from the
+    account's names when the design is read for an account, else VCC's own data sources."""
+    text = name.strip()
+    if _ACCOUNT is not None and text.lower() not in _ACCOUNT.keys and text.lower() in _ACCOUNT.by_friendly:
+        return _ACCOUNT.by_friendly[text.lower()]
+    return _FRIENDLY.get(text.lower(), name)
+
+
+def _data_source_name(text: str) -> str:
+    """A Data Connector's data source: "$(Case|Id)" or the name as it is (VCC takes only data sources there,
+    user 2026-12-11); a label "Case|Owner ID" becomes the API name the GET that sets it uses."""
+    text = text.strip()
+    m = DATA_SOURCE.match(text)
+    if m:
+        return key_name(m.group(1))
+    if key_name(text) != text:
+        return key_name(text)
+    obj, sep, field = text.partition("|")
+    if sep and " " in field:
+        return f"{re.sub(r'\s+', '', obj)}|{sf_api_name(re.sub(r'\s+', '', obj), field)[0]}"
+    return text
+
+
+def _salesforce_box(ctx: _Context, a: Applet, lines: list[str], action: str) -> dict:
+    """A Salesforce GET, CREATE or UPDATE box: "Data Connector: Salesforce GET / Object: Case / Retrieve multiple
+    records: No / Match: Id = $(ExternalId) / Fields to Retrieve: / CaseNumber ..." (fields by API name or label);
+    CREATE and UPDATE: "Object: Case / Fields: / Subject | $(CaseDetails_Subject)" (the value is a data source,
+    with or without $( ))."""
+    obj, match, retrieve, params, guessed, maximum = "", None, [], [], [], None
+    section = None
+    for line in lines[1:]:
+        head = re.match(r"^(Object|Match|Retrieve multiple records|Fields to Retrieve|Fields)\s*:\s*(.*)$", line, re.I)
+        if head:
+            key, value = head.group(1).lower(), head.group(2).strip()
+            if key == "object":
+                obj = re.sub(r"\s+", "", value)
+            elif key == "match":
+                match = value
+            elif key == "retrieve multiple records":
+                many = re.match(r"^yes\b(?:.*?(\d+))?", value, re.I)
+                if many:
+                    maximum = many.group(1)
+                    if not maximum:
+                        ctx.todo(a, "\"Retrieve multiple records: Yes\" without a maximum: set it in the portal")
+            else:
+                section = "retrieve" if key == "fields to retrieve" else "fields"
+                if value:
+                    (retrieve if section == "retrieve" else params).append(value)
+            continue
+        if section == "retrieve":
+            retrieve.append(line)
+        elif section == "fields":
+            params.append(line)
+        else:
+            ctx.todo(a, f"line '{line}' of its box is not understood: ignored")
+    if not obj:
+        ctx.todo(a, "no \"Object:\" line: the Salesforce object is not set")
+
+    def field(name: str) -> str:
+        o, sep, f = name.partition("|")
+        o, f = (re.sub(r"\s+", "", o), f) if sep else (obj, name)
+        api, guess = sf_api_name(o, f)
+        if guess:
+            guessed.append(f"'{name.strip()}' -> {o}|{api}")
+        return f"{o}|{api}"
+
+    settings = {**copy.deepcopy(DC_UPDATE_DEFAULTS), "Action": action, "MatchObjectName": obj}
+    if action == "GetSalesforceData":
+        m = re.match(r"^(.+?)\s*=\s*(.+)$", match or "")
+        if not m:
+            ctx.todo(a, "no \"Match: <field> = <data source>\" line: the record to get is not set")
+        settings["ResponseItems"] = sorted(dict.fromkeys(field(f) for f in retrieve))  # VCC keeps them sorted
+        settings["CrmCreationViewModel"] = {"CrmObjectParameters": []}
+        settings["CrmRetrievalViewModel"] = {
+            "MatchBy": "Data Source" if m else "", "MatchDataSource": _data_source_name(m.group(2)) if m else None,
+            "FieldToMatch": field(m.group(1)) if m else None, "MaxRecords": maximum, "UseRawSoql": False, "Soql": None}
+        if not retrieve:
+            ctx.todo(a, "no fields to retrieve")
+    else:
+        rows = []
+        if match:  # UPDATE: "Match: Id = $(Case|Id)" names the record
+            m = re.match(r"^(.+?)\s*=\s*(.+)$", match)
+            if m:
+                rows.append((m.group(1), m.group(2)))
+        for line in params:
+            parts = re.split(r"\s+\|\s+|\s*=\s*", line, maxsplit=1)
+            if len(parts) != 2:
+                ctx.todo(a, f"field line '{line}' is not \"<field> | <data source>\": ignored")
+                continue
+            rows.append((parts[0], parts[1]))
+        out = []
+        for f, v in rows:
+            crm = field(f)
+            if crm not in {p["CrmField"] for p in out}:
+                out.append({"DataSourceType": 0, "CrmField": crm, "Value": _data_source_name(v)})
+        settings["ResponseItems"] = [f"{obj}|Id"]
+        # VCC stores the fields sorted by name (Viessmann-test, 2026-11-30).
+        settings["CrmCreationViewModel"] = {"CrmObjectParameters": sorted(out, key=lambda p: p["CrmField"])}
+        if not out:
+            ctx.todo(a, "no fields to set")
+    if guessed:
+        ctx.note(a, f"Salesforce API names from the design's labels: {', '.join(guessed)}: check them")
+    raw = [m.group(2) for m in [re.match(r"^(.+?)\s*=\s*(.+)$", match or "")] if m] + \
+          [re.split(r"\s+\|\s+|\s*=\s*", line, maxsplit=1)[-1] for line in params]
+    friendly = [f"'{r.strip()}' -> {key_name(r.strip())}" for r in raw if key_name(r.strip()) != r.strip()]
+    if friendly:
+        ctx.note(a, f"data sources written as VCC shows them, by their key name: {', '.join(friendly)}")
+    return settings
+
+
 def data_connector(ctx: _Context, a: Applet) -> tuple[dict, dict]:
     lines = _lines("\n".join(a.details))
     nxt = {}
@@ -880,6 +1067,9 @@ def data_connector(ctx: _Context, a: Applet) -> tuple[dict, dict]:
         key = {"failure": "NextAppletInterfaceFailure", "fail": "NextAppletInterfaceFailure",
                "no match": "NextAppletFailure"}.get(label.strip().lower(), "NextApplet")
         nxt[key] = target
+    sf = re.match(r"^Data Connector:\s*Salesforce\s+(\w+)\s*$", lines[0], re.I) if lines else None
+    if sf and sf.group(1).upper() in SF_ACTIONS:
+        return _salesforce_box(ctx, a, lines, SF_ACTIONS[sf.group(1).upper()]), nxt
     other = re.match(r"^Data Connector:\s*(\w+)", lines[0]) if lines else None
     if other:  # drawn without its definition (it may hold credentials): created empty
         ctx.create_only[a.name] = (f"a {other.group(1)} Data Connector's definition is not in the design (it may hold "
@@ -1205,7 +1395,8 @@ KINDS = {"SetDataSource": "Set Data Source", "DataAnnouncer": "Announcer", "Menu
          "ScheduleRouter": "Schedule Router", "DialInConfig": "Dial In Config", "Shim": "Route To Interaction Plan",
          "SkillTagger": "Skill Tagger", "DataRetriever": "Data Connector", "ACD": "ACD",
          "VirtualAssistant": "Virtual Assistant", "CallDivert": "Call Connect Router",
-         "DigitStringCollection": "Collect Input"}
+         "DigitStringCollection": "Collect Input", "Priority": "Queue - Set Priority", "CallRecording": "Call Recording",
+         "LoopCounter": "Loop Counter", "Callback": "Callback", "BotConnector": "Bot Connector"}
 
 
 def drop_stencil(applets: list[Applet]) -> tuple[list[Applet], list[str]]:
@@ -1218,8 +1409,19 @@ def drop_stencil(applets: list[Applet]) -> tuple[list[Applet], list[str]]:
     return connected, [a.name for a in applets if a not in connected]
 
 
-def convert(page: Page, applets: list[Applet], read_notes: list[str] | None = None) -> Design:
-    """The plan a design page describes, for import-plan; see Design."""
+def convert(page: Page, applets: list[Applet], read_notes: list[str] | None = None,
+            names: dict[str, str] | None = None) -> Design:
+    """The plan a design page describes, for import-plan; see Design. names: the account's data source names
+    (key -> friendly), to read friendly names and Salesforce labels as that account names them."""
+    global _ACCOUNT
+    previous, _ACCOUNT = _ACCOUNT, AccountNames(names) if names else None
+    try:
+        return _convert(page, applets, read_notes)
+    finally:
+        _ACCOUNT = previous
+
+
+def _convert(page: Page, applets: list[Applet], read_notes: list[str] | None = None) -> Design:
     applets, stencil = drop_stencil(applets)
     boxes = loose_boxes(page, applets)
     name, props, todo, notes = read_header(boxes, page.name)

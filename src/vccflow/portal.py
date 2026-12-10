@@ -1114,6 +1114,20 @@ class PortalClient:
         entries = self._first_from_applets(plan_id, read)
         return None if entries is None else set(entries)
 
+    def data_source_names(self, plan_id: str | None = None) -> dict[str, str] | None:
+        """The account's data sources, key name -> the friendly name the editors show ("ExternalId" -> "External
+        ID", "Case|OwnerId" -> "Case|Owner ID"; user, 2026-12-11), from the same lists as list_data_sources.
+        Read-only. None if the account has no applet that carries the list."""
+        def read(pid: str, applet: dict) -> Any:
+            url = applet.get("configUrl") or ""
+            if url.startswith("Applet?"):
+                entries = (self.get_applet_state(pid, applet).get("dataSourceKeys") or {}).get("metabaseEntries")
+                return entries if isinstance(entries, dict) else None
+            return None
+
+        entries = self._first_from_applets(plan_id, read)
+        return None if entries is None else {str(k): str(v) for k, v in entries.items()}
+
     def list_custom_configurations(self, plan_id: str | None = None) -> list[str] | None:
         """The account's Custom Configuration names (CustomAccountConfigs), without their values.
 
