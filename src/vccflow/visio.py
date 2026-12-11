@@ -73,6 +73,7 @@ class Shape:
     y: float
     w: float
     h: float
+    raw: str = ""  # the text as typed, empty lines kept (a yellow shape's "<plan>\n\n<applet>")
 
 
 @dataclass
@@ -84,6 +85,7 @@ class Applet:
     details: list[str] = field(default_factory=list)  # texts of the boxes next to it, lines kept
     boxes: list[Shape] = field(default_factory=list, repr=False)  # those boxes
     core_target: str | None = None  # Route to Interaction Plan: the applet in the CORE plan (yellow shape)
+    core_plan: str | None = None  # and the CORE plan, when the yellow shape names it ("<plan>\n\n<applet>")
     starts: list[str] = field(default_factory=list)  # texts of the Start shapes connected to it ("Start", "Start (x)")
 
 
@@ -146,7 +148,9 @@ def _shapes(parent: ET.Element, masters: dict, dx: float = 0.0, dy: float = 0.0)
         m_fill, m_w, m_h = masters.get(s.get("Master"), (None, 0.0, 0.0))
         w, h = _num(s, "Width") or m_w, _num(s, "Height") or m_h
         fill = _cell(s, "FillForegnd") or m_fill
-        yield Shape(s.get("ID"), _text(s), fill.lower() if fill else None, x, y, w, h), s
+        t = s.find("v:Text", NS)
+        yield Shape(s.get("ID"), _text(s), fill.lower() if fill else None, x, y, w, h,
+                    "".join(t.itertext()) if t is not None else ""), s
         yield from _shapes(s, masters, x - _num(s, "LocPinX"), y - _num(s, "LocPinY"))
 
 
@@ -289,6 +293,15 @@ def _distance(a: Shape, b: Shape) -> float:
     return math.hypot(gx, gy)
 
 
+def core_names(text: str) -> tuple[str | None, str]:
+    """A yellow shape's (plan, applet): "<plan>", an empty line, "<applet>" (user, 2026-12-11), or only the
+    applet's name (the older designs)."""
+    parts = [p for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
+    if len(parts) >= 2:
+        return re.sub(r"\s+", " ", " ".join(parts[:-1])).strip(), applet_name(parts[-1])
+    return None, applet_name(text)
+
+
 def is_marker(s: Shape) -> bool:
     return s.fill == MARKER_FILL and bool(MARKER.match(s.text))
 
@@ -386,7 +399,7 @@ def page_applets(page: Page, colours: dict[str, str] = VIESSMANN_COLOURS,
     for src, dst, _ in page.connectors:
         a = by_shape.get(src)
         if a and a.type == "Shim" and dst in targets:
-            a.core_target = applet_name(targets[dst].text)
+            a.core_plan, a.core_target = core_names(targets[dst].raw or targets[dst].text)
             route_of[dst] = a
     labels = _overlapping_labels(page, by_shape, notes)
     for (src, dst, _), label in zip(page.connectors, labels):

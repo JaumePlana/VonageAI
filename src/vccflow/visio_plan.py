@@ -808,8 +808,8 @@ def dial_in_config(ctx: _Context, a: Applet) -> tuple[dict, dict]:
 
 
 def route(ctx: _Context, a: Applet) -> tuple[dict, dict]:
-    # The CORE plan: a box "Interaction Plan: <plan>" next to the route (as in the CH designs, and as
-    # plan-to-visio draws it, the applet's name being another), else the shape's text.
+    # The CORE plan: a box "Interaction Plan: <plan>" next to the route (as in the CH designs), else the yellow
+    # shape's first line(s) ("<plan>\n\n<applet>", as plan-to-visio draws it since 2026-12-11), else the shape's text.
     by_source = next((m.group(1).strip() for d in a.details
                       if (m := re.match(r"^Route To Data Source\s*:\s*(.+)$", d.replace("\n", " "), re.I))), None)
     if by_source:  # "Route To Data Source: $(name)": the plan the data source names at run time
@@ -818,7 +818,9 @@ def route(ctx: _Context, a: Applet) -> tuple[dict, dict]:
                 {"FailureApplet": a.next[0][1]} if a.next else {})
     named = next((m.group(1).strip() for d in a.details
                   if (m := re.match(r"^Interaction Plan\s*[:=]?\s*(.+)$", d.replace("\n", " "), re.I))), None)
-    plan = "" if named == "<none>" else named or re.sub(r"\s+", " ", a.shape.text).strip()
+    if named and a.core_plan and named != a.core_plan:
+        ctx.note(a, f"the box names the plan '{named}', the yellow shape '{a.core_plan}': the box's is taken")
+    plan = "" if named == "<none>" else named or a.core_plan or re.sub(r"\s+", " ", a.shape.text).strip()
     if not a.core_target:
         ctx.todo(a, f"no yellow shape names the applet to jump to in '{plan}'")
     if not a.next:  # on purpose (user, 2026-11-30): the call ends in the CORE plan

@@ -275,3 +275,50 @@ def test_a_router_with_several_data_sources_is_drawn_with_a_line_of_values_each_
     out = tmp_path / "two.vsdx"
     visio_write.write(d, template(tmp_path / "t.vsdx"), out)
     assert visio_write.round_trip(doc, out, "Two Sources") == []
+
+
+def test_connectors_leave_at_the_bottom_arrive_at_the_top_and_keep_clear_of_shapes():
+    def sds(name, *targets):
+        return {"name": name, "type": "SetDataSource", "next": dict(zip(("NextApplet",), targets)),
+                "settings": {"DataSources": [{"Key": "X", "Value": "1"}]}}
+    menu = {"name": "Menu", "type": "Menu", "next": {"Choices.1": "Short", "Choices.2": "Long 1", "TimeoutApplet": "Menu"},
+            "settings": {"AnnouncementType": "ExternalFile", "AnnouncementDataSource": "M", "TimeoutCount": 3,
+                         "Timeout": 5, "BargeIn": True}}
+    doc = {"plan": {"name": "P", "initialApplet": "Start"}, "applets": [
+        sds("Start", "Menu"), menu, sds("Short", "End"), sds("Long 1", "Long 2"), sds("Long 2", "End"), sds("End", "Start")]}
+    d = visio_write.draw(doc)
+    applets = [b for b in d.boxes if b.role == "applet"]
+    assert {(round(b.w * 2.54, 2), round(b.h * 2.54, 2)) for b in applets} == {(4.0, 3.0)}
+    by_id = {b.id: b for b in d.boxes}
+    routes = visio_write.route(d)
+    solid = [b for b in d.boxes if b.role in ("applet", "box", "start")]
+    for (src, dst, _), (path, begin, end) in zip(d.links, routes):
+        a, b = by_id[src], by_id[dst]
+        assert (begin, end) == (visio_write.BOTTOM, visio_write.TOP)
+        assert path[0] == pytest.approx((a.x, a.y + a.h / 2)) and path[-1] == pytest.approx((b.x, b.y - b.h / 2))
+        for (x0, y0), (x1, y1) in zip(path, path[1:]):
+            assert x0 == pytest.approx(x1) or y0 == pytest.approx(y1)  # right angles only
+            for s in solid:  # no segment through a shape (sampled)
+                for t in (i / 20 for i in range(1, 20)):
+                    x, y = x0 + (x1 - x0) * t, y0 + (y1 - y0) * t
+                    assert not (abs(x - s.x) < s.w / 2 - 0.01 and abs(y - s.y) < s.h / 2 - 0.01), (s.text, x, y)
+    xml = visio_write._shape_xml(next(b for b in d.boxes if b.role == "box" and "Data Source" in b.text), 50)
+    assert "<Cell N='FillPattern' V='0'/>" in xml and "Calibri" in xml
+    assert "<Cell N='Style' V='0'/>" in xml and "<cp " not in xml  # all regular (user, 2026-12-11)
+
+
+def test_the_yellow_shape_names_the_core_plan_and_applet_or_only_the_applet():
+    assert visio.core_names("CORE Function: Get Case\n\nGet Token") == ("CORE Function: Get Case", "Get Token")
+    assert visio.core_names("Get Token") == (None, "Get Token")
+    assert visio.core_names("Get\nToken") == (None, "Get Token")  # a name over two lines is one name
+
+
+def test_an_applet_nothing_leads_to_goes_just_above_the_applets_it_leads_to():
+    def sds(name, *targets):
+        return {"name": name, "type": "SetDataSource", "next": dict(zip(("NextApplet",), targets)),
+                "settings": {"DataSources": []}}
+    doc = {"plan": {"name": "P", "initialApplet": "A"}, "applets": [
+        sds("A", "B"), sds("B", "C"), sds("C", "D"), sds("D"), sds("Side entry", "D")]}
+    row = {n: i for i, layer in enumerate(visio_write._layers(doc)) for n in layer}
+    assert row["Side entry"] == row["D"] - 1 == row["C"]
+    assert row["A"] == 0

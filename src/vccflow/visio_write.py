@@ -41,6 +41,7 @@ KIND_NAMES = {"SetDataSource": "Set Data Source", "DataAnnouncer": "Announcer", 
               "Shim": "Route to Interaction Plan", "SkillTagger": "Skill Tagger", "DataRetriever": "Data Connector",
               "ACD": "ACD (queue)", "VirtualAssistant": "Virtual Assistant", "CallDivert": "Call Connect Router",
               "DigitStringCollection": "Collect Input"}
+WHITE_TEXT = {COLOUR_OF[t] for t in ("DataAnnouncer", "Shim", "ScheduleRouter", "ACD")}
 UNKNOWN_FILL = "#bfbfbf"  # a type the legend has no colour for
 DARK = {"#000000", "#002060", "#7030a0", "#0070c0", "#31859b", "#a21ceb", "#c05046", "#d68c1c", "#9dbb61"}
 OB_CLID = {"CustomerClid": "Customer CLID", "InteractionPlanClid": "Interaction Plan CLID",
@@ -48,10 +49,16 @@ OB_CLID = {"CustomerClid": "Customer CLID", "InteractionPlanClid": "Interaction 
 DAY_ABBR = ("Mo", "Tu", "We", "Th", "Fr", "Sa", "Su")
 MONTH_ABBR = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
-APPLET_W, APPLET_H = 1.9, 1.9  # squares, diamonds alike (user, 2026-12-01); names wrap inside
-GAP_X, GAP_Y, BOX_GAP = 0.9, 1.4, 0.05
+CM = 1 / 2.54
+# As in the user's designs (user, 2026-12-11): applets 4 x 3 cm, Data Routers (diamonds) 4.33 x 4.2 cm; names
+# wrap inside. Text: Calibri 10 pt, regular; white on announcers, Route to Interaction Plan, Schedule Routers
+# and ACDs, black elsewhere. The boxes giving an applet's settings sit to its right, transparent.
+APPLET_W, APPLET_H = 4 * CM, 3 * CM
+ROUTER_W, ROUTER_H = 4.33 * CM, 4.2 * CM
+GAP_X, GAP_Y, BOX_GAP, MARGIN = 0.8, 1.2, 0.0, 1.0  # settings boxes against their applet
 START_W, START_H, START_FILL = 1.5, 0.8, "#ffffff"  # the Start shape: a white pill (visio.START_TEXT)
-CHAR_W, LINE_H = 0.075, 0.17  # inches per character and per line at the boxes' font size
+LINE_H = 0.17  # inches per line at 10 pt
+FONT, FONT_SIZE, LABEL_SIZE = "Calibri", 10 / 72, 8 / 72  # shapes 10 pt, connector labels 8 pt (user, 2026-12-11)
 
 
 @dataclass
@@ -64,14 +71,27 @@ class Box:
     h: float = 0.0
     id: int = 0
     role: str = "box"  # applet, box, marker, frame, title, text, sample, start
-    bus: float = 0.0  # an applet: the level its connectors run along, in the gap below its row
     diamond: bool = False  # drawn as a diamond (Data Routers, user 2026-12-01)
 
     def size(self, min_w: float = 0.0) -> "Box":
+        """Fitted to its text (user, 2026-12-11): Calibri 10 pt widths, Visio's 4 pt margins."""
         lines = self.text.split("\n")
-        self.w = max(min_w, min(7.0, max(len(line) for line in lines) * CHAR_W + 0.3))
-        self.h = len(lines) * LINE_H + 0.2
+        self.w = max(min_w, min(7.0, max(text_width(line) for line in lines) + 0.15))
+        self.h = len(lines) * LINE_H + 0.14
         return self
+
+
+# Calibri's advance widths (thousandths of the font size) of the characters 32 to 126; others as an "n".
+CALIBRI = (226, 326, 401, 498, 507, 715, 682, 221, 303, 303, 498, 498, 250, 306, 252, 386, 507, 507, 507, 507, 507,
+           507, 507, 507, 507, 507, 268, 268, 498, 498, 498, 463, 894, 579, 544, 533, 615, 488, 459, 631, 623, 252, 319,
+           520, 420, 855, 646, 662, 517, 673, 543, 459, 487, 642, 567, 890, 519, 487, 468, 307, 386, 307, 498, 498, 291,
+           479, 525, 423, 525, 498, 305, 471, 525, 230, 239, 455, 230, 799, 525, 527, 525, 525, 349, 391, 335, 525, 452,
+           715, 433, 453, 395, 314, 460, 314, 498)
+
+
+def text_width(line: str, points: float = 10) -> float:
+    """Inches a line takes in Calibri at that size."""
+    return sum(CALIBRI[ord(c) - 32] if 32 <= ord(c) <= 126 else 525 for c in line) / 1000 * points / 72
 
 
 @dataclass
@@ -510,7 +530,9 @@ def draw(doc: dict, plan_meta: dict | None = None, numbers: list[dict] | None = 
                 text = f"Route To Data Source: {s.get('DataSourceName')}"
                 labels, covered = {k: "Failure" for k in a.get("next", {})}, set()  # straight to its failure applet
             else:
-                text = f"Interaction Plan: {s.get('TargetPlan') or '<none>'}"
+                # The yellow shape names the CORE plan and the applet (user, 2026-12-11): "<plan>\n\n<applet>";
+                # without an applet to jump to, a box names the plan.
+                text = "" if s.get("TargetApplet") else f"Interaction Plan: {s.get('TargetPlan') or '<none>'}"
                 labels, covered = {}, set(a.get("next", {}))  # drawn through the yellow shape
         elif t == "SkillTagger":
             text = _skill_tagger(a, gaps)
@@ -600,8 +622,10 @@ def _layers(doc: dict) -> list[list[str]]:
     depth: dict[str, int] = {}
     order = [n for n in names if not preds[n]]
     remaining = {n: len(preds[n]) for n in names}
+    topo = []
     while order:
         n = order.pop(0)
+        topo.append(n)
         depth[n] = max((depth[p] + 1 for p in preds[n]), default=0)
         for t in forward[n]:
             remaining[t] -= 1
@@ -609,6 +633,22 @@ def _layers(doc: dict) -> list[list[str]]:
                 order.append(t)
     for n in names:  # (a cycle the walk did not break: should not happen)
         depth.setdefault(n, 0)
+    # An applet nothing leads to (other than the initial one), and what hangs from it alone, goes just above
+    # the applets it leads to, not at the top (user, 2026-12-11: no very long connectors).
+    initial = doc["plan"].get("initialApplet")
+    pulled = {n for n in names if not preds[n] and n != initial}
+    grew = True
+    while grew:
+        grew = False
+        for n in names:
+            if n not in pulled and preds[n] and n != initial and all(p in pulled for p in preds[n]):
+                pulled.add(n)
+                grew = True
+    for n in reversed(topo):
+        if n in pulled and forward[n]:
+            depth[n] = max(depth[n], min(depth[t] for t in forward[n]) - 1)
+    used = sorted(set(depth.values()))
+    depth = {n: used.index(v) for n, v in depth.items()}  # no empty rows
     layers: list[list[str]] = [[] for _ in range(max(depth.values(), default=-1) + 1)]
     for n in names:
         layers[depth[n]].append(n)
@@ -633,51 +673,128 @@ def _layers(doc: dict) -> list[list[str]]:
     return layers
 
 
+def _isotonic(targets: list[float]) -> list[float]:
+    """The non-decreasing values nearest the targets (least squares; pool adjacent violators)."""
+    pools: list[list[float]] = []  # [sum, count]
+    for t in targets:
+        pools.append([t, 1])
+        while len(pools) > 1 and pools[-2][0] / pools[-2][1] > pools[-1][0] / pools[-1][1]:
+            total, count = pools.pop()
+            pools[-1][0] += total
+            pools[-1][1] += count
+    out: list[float] = []
+    for total, count in pools:
+        out += [total / count] * int(count)
+    return out
+
+
+def _centres(layers: list[list[str]], left: dict[str, float], right: dict[str, float],
+             edges: dict[str, list[str]]) -> dict[str, float]:
+    """Each applet's centre x, as a tree (user, 2026-12-11): an applet centred under the applets leading to it,
+    and above those it leads to, the row's order kept, its blocks (applet and settings) GAP_X apart. Sweeps
+    down and up; each row placed as near the wanted centres as it can (least squares)."""
+    preds: dict[str, list[str]] = {n: [] for layer in layers for n in layer}
+    for n, ts in edges.items():
+        for t in ts:
+            if t in preds and t != n:
+                preds[t].append(n)
+    row = {n: i for i, layer in enumerate(layers) for n in layer}
+    cx: dict[str, float] = {}
+    for layer in layers:  # packed from the left to start with
+        x = 0.0
+        for n in layer:
+            cx[n] = x + left[n]
+            x = cx[n] + right[n] + GAP_X
+
+    def place(layer: list[str], wanted: dict[str, float]) -> None:
+        offsets, o = [], 0.0
+        for i, n in enumerate(layer):
+            if i:
+                o += right[layer[i - 1]] + GAP_X + left[n]
+            offsets.append(o)
+        fitted = _isotonic([wanted[n] - off for n, off in zip(layer, offsets)])
+        for n, y, off in zip(layer, fitted, offsets):
+            cx[n] = y + off
+
+    def mean(ns: list[str], default: float) -> float:
+        return sum(cx[m] for m in ns) / len(ns) if ns else default
+
+    for _ in range(4):
+        for i, layer in enumerate(layers[1:], 1):  # down: under the applets leading to it (from the row above)
+            place(layer, {n: mean([p for p in preds[n] if row[p] < i], cx[n]) for n in layer})
+        for i in range(len(layers) - 2, -1, -1):  # up: above the applets it leads to
+            layer = layers[i]
+            place(layer, {n: mean([t for t in edges.get(n, []) if t in row and row[t] > i], cx[n]) for n in layer})
+    low = min((cx[n] - left[n] for n in cx), default=0.0)
+    return {n: x - low for n, x in cx.items()}
+
+
 def _layout(d: Drawing, doc: dict, blocks: dict[str, dict], by_name: dict[str, dict]) -> None:
     layers = _layers(doc)
     initial = doc["plan"].get("initialApplet")
     initial = initial if initial in blocks else None
+    # Each applet's block: the applet, its settings box against its right side (a schedule's second box under
+    # the first), a route's yellow CORE shape to its right with the route's box under the applet.
+    parts: dict[str, list[tuple[Box, float, float]]] = {}  # name -> (box, x and y of its top left from the applet's)
+    size: dict[str, tuple[float, float, float, float]] = {}  # name -> (w, h, block width, block height)
+    for n in blocks:
+        b = blocks[n]
+        a = b["applet"]
+        router = a["type"] == "DataRouter"
+        w, h = (ROUTER_W, ROUTER_H) if router else (APPLET_W, APPLET_H)
+        text_box = Box(b["text"]).size() if b["text"] else None
+        side_box = Box(b["side"]).size() if b["side"] else None
+        yellow = (Box(f"{a['settings'].get('TargetPlan') or ''}\n\n{a['settings']['TargetApplet']}".strip(),
+                      visio.CORE_TARGET, role="applet").size(1.8)
+                  if a["type"] == "Shim" and a["settings"].get("TargetApplet") else None)
+        items: list[tuple[Box, float, float]] = []
+        right, bottom = w, h
+        if yellow:
+            yellow.h = h
+            items.append((yellow, w + 0.6, 0.0))
+            b["yellow"] = yellow
+            right = w + 0.6 + yellow.w
+            if text_box:
+                items.append((text_box, 0.0, h + 0.05))
+                right, bottom = max(right, text_box.w), h + 0.05 + text_box.h
+                text_box = None
+        box_top = 0.0
+        for box in (text_box, side_box):
+            if box:
+                items.append((box, w + BOX_GAP, box_top))
+                box_top += box.h + BOX_GAP
+                right, bottom = max(right, w + BOX_GAP + box.w), max(bottom, box_top)
+        parts[n] = items
+        size[n] = (w, h, right, bottom)
+    edges = {a["name"]: [t for t in a.get("next", {}).values() if t in blocks] for a in doc["applets"]}
+    cx = _centres(layers, {n: size[n][0] / 2 for n in blocks}, {n: size[n][2] - size[n][0] / 2 for n in blocks}, edges)
     # The Start shape marking the initial applet gets a row of its own above the flow (user, 2026-12-05).
     y = START_H + GAP_Y * 0.6 if initial else 0.0  # top of the current layer (y grows downwards; flipped on writing)
     shapes: dict[str, Box] = {}
     placed = []
     for layer in layers:
-        x, layer_h = 0.0, 0.0
+        band = max(size[n][1] for n in layer)
+        layer_h = 0.0
         for n in layer:
             b = blocks[n]
             a = b["applet"]
-            text_box = Box(b["text"]).size(APPLET_W) if b["text"] else None
-            side_box = Box(b["side"]).size() if b["side"] else None
-            yellow = (Box(a["settings"].get("TargetApplet"), visio.CORE_TARGET, role="applet").size(1.8)
-                      if a["type"] == "Shim" and a["settings"].get("TargetApplet") else None)
-            col_w = max(APPLET_W, text_box.w if text_box else 0)
-            block_w = col_w + (BOX_GAP + side_box.w if side_box else 0) + (0.6 + yellow.w if yellow else 0)
-            applet = d.add(Box(n, b["fill"], x + APPLET_W / 2, y + APPLET_H / 2, APPLET_W, APPLET_H, role="applet",
-                               diamond=a["type"] == "DataRouter"))
+            w, h, block_w, block_h = size[n]
+            top = y + (band - h) / 2  # the row's applets share a centre line
+            x = cx[n] - w / 2
+            applet = d.add(Box(n, b["fill"], cx[n], top + h / 2, w, h, role="applet", diamond=a["type"] == "DataRouter"))
             shapes[n] = applet
-            h = APPLET_H
-            if text_box:
-                text_box.x, text_box.y = x + text_box.w / 2, y + APPLET_H + BOX_GAP + text_box.h / 2
-                d.add(text_box)
-                h += BOX_GAP + text_box.h
-            if side_box:
-                side_box.x, side_box.y = x + APPLET_W + BOX_GAP + side_box.w / 2, y + side_box.h / 2
-                d.add(side_box)
-                h = max(h, side_box.h)
-            if yellow:
-                yellow.x, yellow.y, yellow.h = x + APPLET_W + 0.6 + yellow.w / 2, y + APPLET_H / 2, APPLET_H
-                d.add(yellow)
-                b["yellow"] = yellow
+            for box, dx, dy in parts[n]:
+                box.x, box.y = x + dx + box.w / 2, top + dy + box.h / 2
+                d.add(box)
             if b["marker"]:
-                d.add(Box(b["marker"], visio.MARKER_FILL, x + 0.2, y + APPLET_H - 0.2, 0.3, 0.3, role="marker"))
+                d.add(Box(b["marker"], visio.MARKER_FILL, x + 0.2, top + h - 0.2, 0.3, 0.3, role="marker"))
             placed.append(n)
-            x += block_w + GAP_X
-            layer_h = max(layer_h, h)
-        d.width = max(d.width, x)
-        for k, n in enumerate(layer):  # each source its own level, so connectors do not share one line
-            shapes[n].bus = y + layer_h + 0.25 + (k % 6) * 0.15
+            layer_h = max(layer_h, top - y + block_h)
+            d.width = max(d.width, x + block_w + MARGIN)
         y += layer_h + GAP_Y
     d.height = y
+    for box in d.boxes:  # room on the left for the connectors that go round
+        box.x += MARGIN
     if initial:
         a = shapes[initial]
         start = d.add(Box("Start", START_FILL, a.x, START_H / 2, START_W, START_H, role="start"))
@@ -879,13 +996,16 @@ def _shape_xml(b: Box, page_h: float) -> str:
     block and connection points are written with their values (not left to a stencil's)."""
     w, h, y = b.w, b.h, page_h - b.y
     frame = b.role == "frame"
+    tw, th = (w * 0.62, h * 0.62) if b.diamond else (w, h)  # a diamond's text in its middle (centred)
     xml = (_cell("PinX", b.x) + _cell("PinY", y) + _cell("Width", w) + _cell("Height", h)
            + _cell("LocPinX", w / 2, "Width*0.5") + _cell("LocPinY", h / 2, "Height*0.5")
            + _cell("TxtPinX", w / 2, "Width*0.5") + _cell("TxtPinY", h / 2, "Height*0.5")
-           + _cell("TxtWidth", w, "Width*1") + _cell("TxtHeight", h, "Height*1")
-           + _cell("TxtLocPinX", w / 2, "TxtWidth*0.5") + _cell("TxtLocPinY", h / 2, "TxtHeight*0.5"))
+           + _cell("TxtWidth", tw, f"Width*{tw / w:.2f}") + _cell("TxtHeight", th, f"Height*{th / h:.2f}")
+           + _cell("TxtLocPinX", tw / 2, "TxtWidth*0.5") + _cell("TxtLocPinY", th / 2, "TxtHeight*0.5"))
     xml += f"<Cell N='VerticalAlign' V='{0 if frame else 1}'/>"
-    if b.fill:
+    if b.fill and b.role == "box" and b.fill == "#ffffff":  # settings boxes: transparent (still white for the reader)
+        xml += f"<Cell N='FillForegnd' V='{b.fill.upper()}'/><Cell N='FillPattern' V='0'/>"
+    elif b.fill:
         xml += f"<Cell N='FillForegnd' V='{b.fill.upper()}'/><Cell N='FillPattern' V='1'/>"
     else:
         xml += "<Cell N='FillPattern' V='0'/>"
@@ -896,99 +1016,327 @@ def _shape_xml(b: Box, page_h: float) -> str:
     else:
         weight = 0.0278 if frame else 0.0104  # 2 pt frames, 0.75 pt shapes
         xml += f"<Cell N='LinePattern' V='1'/><Cell N='LineColor' V='#000000'/>" + _cell("LineWeight", weight)
-    colour = "#FFFFFF" if b.fill in DARK else "#000000"
-    size = {"title": 0.3333, "frame": 0.1944, "marker": 0.1111}.get(b.role, 0.1389 if b.role in ("applet", "sample")
-                                                                     else 0.1111)
-    bold = 1 if b.role in ("title", "frame", "applet", "start") else 0
-    xml += (f"<Section N='Character'><Row IX='0'><Cell N='Color' V='{colour}'/><Cell N='Size' V='{size}'/>"
-            f"<Cell N='Style' V='{bold}'/></Row></Section>")
+    colour = "#FFFFFF" if b.fill in WHITE_TEXT and b.role in ("applet", "sample") else "#000000"
+    size = {"title": 0.3333, "frame": 0.1944}.get(b.role, FONT_SIZE)
+    bold = 1 if b.role in ("title", "frame") else 0  # all else regular (user, 2026-12-11)
+    xml += (f"<Section N='Character'><Row IX='0'><Cell N='Font' V='{FONT}'/><Cell N='Color' V='{colour}'/>"
+            f"<Cell N='Size' V='{size:.4f}'/><Cell N='Style' V='{bold}'/></Row></Section>")
     centre = b.role in ("applet", "sample", "marker", "title", "start")
     xml += f"<Section N='Paragraph'><Row IX='0'><Cell N='HorzAlign' V='{1 if centre else 0}'/></Row></Section>"
     xml += ("<Section N='Connection'>" + "".join(
         f"<Row T='Connection' IX='{i}'>" + _cell("X", px * w, f"Width*{px}") + _cell("Y", py * h, f"Height*{py}") + "</Row>"
-        for i, (px, py) in enumerate(((0.5, 0), (1, 0.5), (0.5, 1), (0, 0.5)))) + "</Section>")
-    if b.diamond:
-        corners = ((0.5, 0), (1, 0.5), (0.5, 1), (0, 0.5), (0.5, 0))
-        xml += ("<Section N='Geometry' IX='0'><Cell N='NoFill' V='0'/><Cell N='NoLine' V='0'/><Cell N='NoShow' V='0'/>"
-                + "".join(f"<Row T='{'MoveTo' if i == 0 else 'LineTo'}' IX='{i + 1}'>" + _cell("X", px * w, f"Width*{px}")
-                          + _cell("Y", py * h, f"Height*{py}") + "</Row>" for i, (px, py) in enumerate(corners))
-                + "</Section>")
-        return (f"<Shape ID='{b.id}' Type='Shape' LineStyle='3' FillStyle='3' TextStyle='3'>"
-                f"{xml.replace(_cell('TxtWidth', w, 'Width*1'), _cell('TxtWidth', w * 0.62, 'Width*0.62'))}"
-                f"<Text>{escape(b.text)}</Text></Shape>")
+        for i, (px, py) in enumerate(PORTS)) + "</Section>")
+    corners = (((0.5, 0), (1, 0.5), (0.5, 1), (0, 0.5), (0.5, 0)) if b.diamond
+               else ((0, 0), (1, 0), (1, 1), (0, 1), (0, 0)))
     xml += ("<Section N='Geometry' IX='0'><Cell N='NoFill' V='0'/><Cell N='NoLine' V='0'/><Cell N='NoShow' V='0'/>"
-            "<Row T='MoveTo' IX='1'>" + _cell("X", 0, "Width*0") + _cell("Y", 0, "Height*0") + "</Row>"
-            "<Row T='LineTo' IX='2'>" + _cell("X", w, "Width*1") + _cell("Y", 0, "Height*0") + "</Row>"
-            "<Row T='LineTo' IX='3'>" + _cell("X", w, "Width*1") + _cell("Y", h, "Height*1") + "</Row>"
-            "<Row T='LineTo' IX='4'>" + _cell("X", 0, "Width*0") + _cell("Y", h, "Height*1") + "</Row>"
-            "<Row T='LineTo' IX='5'>" + _cell("X", 0, "Geometry1.X1") + _cell("Y", 0, "Geometry1.Y1") + "</Row>"
-            "</Section>")
+            + "".join(f"<Row T='{'MoveTo' if i == 0 else 'LineTo'}' IX='{i + 1}'>" + _cell("X", px * w, f"Width*{px}")
+                      + _cell("Y", py * h, f"Height*{py}") + "</Row>" for i, (px, py) in enumerate(corners))
+            + "</Section>")
     return (f"<Shape ID='{b.id}' Type='Shape' LineStyle='3' FillStyle='3' TextStyle='3'>{xml}"
             f"<Text>{escape(b.text)}</Text></Shape>")
 
 
-def _connector_xml(cid: int, a: Box, b: Box, label: str, page_h: float, conn_master: str) -> tuple[str, str]:
-    """A dynamic connector glued to both shapes as Visio glues them (_WALKGLUE with a trigger on each shape),
-    with its path: down from the source's bottom to the target's top, or round the right when going back up."""
-    same_row = abs(b.y - a.y) < 0.01
-    up = b.y < a.y and not same_row
-    if same_row:  # side to side
-        right = b.x > a.x
-        bx, by = a.x + (a.w / 2 if right else -a.w / 2), page_h - a.y
-        ex, ey = b.x + (-b.w / 2 if right else b.w / 2), page_h - b.y
-    elif up:  # from the source's right side round to the target's right side
-        bx, by = a.x + a.w / 2, page_h - a.y
-        ex, ey = b.x + b.w / 2, page_h - b.y
-    else:  # down: from the source's bottom along its level to above the target
-        bx, by = a.x, page_h - (a.y + a.h / 2)
-        ex, ey = b.x, page_h - (b.y - b.h / 2)
-    w, h = ex - bx, ey - by
-    if same_row:
-        points = [(0, 0), (w, h)]
-        label_x, label_y = w / 2, 0.12
-    elif up:
-        out = max(0.0, w) + 0.4 + (a.id % 6) * 0.1
-        points = [(0, 0), (out, 0), (out, h), (w, h)]
-        label_x, label_y = (out + w) / 2, h + 0.12
+# Connection points (Visio's y up): 0 bottom centre, 1 right middle, 2 top centre, 3 left middle.
+PORTS = ((0.5, 0), (1, 0.5), (0.5, 1), (0, 0.5))
+BOTTOM, RIGHT, TOP, LEFT = 0, 1, 2, 3
+CLEAR = 0.15  # how far connectors keep from shapes
+BEND, CROSS, OVERLAP = 0.6, 1.5, 4.0  # route costs, in inches of length
+
+
+def _port(b: Box, port: int) -> tuple[float, float]:
+    """A connection point in drawing coordinates (y down)."""
+    return {BOTTOM: (b.x, b.y + b.h / 2), RIGHT: (b.x + b.w / 2, b.y), TOP: (b.x, b.y - b.h / 2),
+            LEFT: (b.x - b.w / 2, b.y)}[port]
+
+
+STEP = {BOTTOM: (0, 1), RIGHT: (1, 0), TOP: (0, -1), LEFT: (-1, 0)}  # leaving a port outwards (y down)
+
+
+def route(d: Drawing) -> list[tuple[list[tuple[float, float]], int, int]]:
+    """Each link's path (points, y down), begin port and end port (user, 2026-12-11): connectors leave a shape
+    at the bottom centre (a Data Router also at its left or right corner) and arrive at the top centre; right
+    angles only, clear of the applets and their settings boxes, with as few bends and crossings as can be.
+    A Route to Interaction Plan goes straight to the CORE applet beside it, side to side.
+    The routes are found on a grid of the lines along the shapes' edges, centres and the gaps between them
+    (A*, costing length, bends, crossings and running along another connector)."""
+    import heapq
+    from bisect import bisect_left, bisect_right
+    by_id = {b.id: b for b in d.boxes}
+    obstacles = [b for b in d.boxes if b.role != "marker" and b.w and b.h]
+    rects = [(b.x - b.w / 2 - CLEAR, b.y - b.h / 2 - CLEAR, b.x + b.w / 2 + CLEAR, b.y + b.h / 2 + CLEAR)
+             for b in obstacles]
+    xs_set, ys_set = set(), set()
+    for (x0, y0, x1, y1), b in zip(rects, obstacles):
+        xs_set.update((round(x0, 4), round(x1, 4), round(b.x, 4)))
+        ys_set.update((round(y0, 4), round(y1, 4), round(b.y, 4)))
+    for b in obstacles:
+        for port in PORTS_USED:
+            px, py = _port(b, port)
+            dx, dy = STEP[port]
+            xs_set.add(round(px + dx * CLEAR, 4))
+            ys_set.add(round(py + dy * CLEAR, 4))
+    lo_x, hi_x = min(xs_set) - 0.6, max(xs_set) + 0.6
+    lo_y, hi_y = min(ys_set) - 0.6, max(ys_set) + 0.6
+    for v_set, lo, hi in ((xs_set, lo_x, hi_x), (ys_set, lo_y, hi_y)):
+        vals = sorted(v_set)
+        v_set.update(round((a + b) / 2, 4) for a, b in zip(vals, vals[1:]) if b - a > 0.3)  # gaps' middles
+        v_set.update((round(lo, 4), round(hi, 4)))
+    xs, ys = sorted(xs_set), sorted(ys_set)
+    nx, ny = len(xs), len(ys)
+    # Blocked grid edges: horizontal (j, i) joins (i, j)-(i+1, j); vertical (i, j) joins (i, j)-(i, j+1).
+    h_block, v_block = set(), set()
+    for x0, y0, x1, y1 in rects:
+        js = range(bisect_right(ys, y0 + 1e-6), bisect_left(ys, y1 - 1e-6))  # lines strictly inside
+        is_ = range(bisect_right(xs, x0 + 1e-6), bisect_left(xs, x1 - 1e-6))
+        for j in js:
+            for i in range(max(0, is_.start - 1), min(nx - 1, is_.stop)):
+                if x0 < (xs[i] + xs[i + 1]) / 2 < x1:
+                    h_block.add((j, i))
+        for i in is_:
+            for j in range(max(0, js.start - 1), min(ny - 1, js.stop)):
+                if y0 < (ys[j] + ys[j + 1]) / 2 < y1:
+                    v_block.add((i, j))
+    h_used: dict[tuple[int, int], set[int]] = {}
+    v_used: dict[tuple[int, int], set[int]] = {}
+    ends = [(by_id[s_], by_id[t_]) for s_, t_, _ in d.links]
+
+    def related(k: int, others: set[int]) -> bool:  # same source or same target: may share a line
+        return all(ends[o][0] is ends[k][0] or ends[o][1] is ends[k][1] for o in others)
+
+    def node(x: float, y: float) -> tuple[int, int]:
+        return bisect_left(xs, round(x, 4) - 1e-6), bisect_left(ys, round(y, 4) - 1e-6)
+
+    def search(k: int, starts: list[tuple[int, float]], goal_port: int, a: Box, b: Box):
+        gx, gy = _port(b, goal_port)
+        gdx, gdy = STEP[goal_port]
+        goal = node(gx + gdx * CLEAR, gy + gdy * CLEAR)
+        arrive = {TOP: BOTTOM, BOTTOM: TOP, LEFT: RIGHT, RIGHT: LEFT}[goal_port]  # moving that way into it
+        heap, best, came = [], {}, {}
+        for port, extra in starts:
+            px, py = _port(a, port)
+            dx, dy = STEP[port]
+            n0 = node(px + dx * CLEAR, py + dy * CLEAR)
+            st = (n0, port)
+            best[st] = extra
+            came[st] = (None, port)
+            heapq.heappush(heap, (extra, extra, st))
+        while heap:
+            f, g, st = heapq.heappop(heap)
+            if g > best.get(st, 1e18):
+                continue
+            (i, j), dirn = st
+            if (i, j) == goal and dirn == arrive:
+                path, cur = [], st
+                while cur is not None:
+                    path.append(cur[0])
+                    prev = came[cur][0]
+                    if prev is None:
+                        port = came[cur][1]
+                    cur = prev
+                return list(reversed(path)), port
+            for nd, (dx, dy) in STEP.items():
+                if (nd + 2) % 4 == dirn:  # no turning back
+                    continue
+                ni, nj = i + dx, j + dy
+                if not (0 <= ni < nx and 0 <= nj < ny):
+                    continue
+                if dy == 0:
+                    e = (j, min(i, ni))
+                    if e in h_block:
+                        continue
+                    length, used, cross = abs(xs[ni] - xs[i]), h_used.get(e), (v_used.get((ni, nj - 1)), v_used.get((ni, nj)))
+                else:
+                    e = (i, min(j, nj))
+                    if e in v_block:
+                        continue
+                    length, used, cross = abs(ys[nj] - ys[j]), v_used.get(e), (h_used.get((nj, ni - 1)), h_used.get((nj, ni)))
+                cost = length + (BEND if nd != dirn else 0)
+                if used and not related(k, used):
+                    cost += OVERLAP * length
+                if cross[0] and cross[1] and not related(k, cross[0] | cross[1]):
+                    cost += CROSS
+                ng = g + cost
+                ns = ((ni, nj), nd)
+                if ng < best.get(ns, 1e18):
+                    best[ns] = ng
+                    came[ns] = (st, nd)
+                    h = abs(xs[ni] - xs[goal[0]]) + abs(ys[nj] - ys[goal[1]])
+                    heapq.heappush(heap, (ng + h, ng, ns))
+        return None, None
+
+    order = sorted(range(len(d.links)), key=lambda k: abs(ends[k][0].x - ends[k][1].x) + abs(ends[k][0].y - ends[k][1].y))
+    out: list = [None] * len(d.links)
+    for k in order:
+        a, b = ends[k]
+        if b.fill == visio.CORE_TARGET and a.role == "applet" and abs(a.y - b.y) < 0.01:  # beside it: side to side
+            out[k] = ([_port(a, RIGHT), _port(b, LEFT)], RIGHT, LEFT)
+            continue
+        starts = [(BOTTOM, 0.0)] + ([(LEFT, 0.2), (RIGHT, 0.2)] if a.diamond else [])
+        nodes, port = search(k, starts, TOP, a, b)
+        if nodes is None:  # no way round (should not happen): straight down and across
+            p0, p1 = _port(a, BOTTOM), _port(b, TOP)
+            mid = (p0[1] + p1[1]) / 2
+            out[k] = ([p0, (p0[0], mid), (p1[0], mid), p1], BOTTOM, TOP)
+            continue
+        for (i0, j0), (i1, j1) in zip(nodes, nodes[1:]):
+            if j0 == j1:
+                h_used.setdefault((j0, min(i0, i1)), set()).add(k)
+            else:
+                v_used.setdefault((i0, min(j0, j1)), set()).add(k)
+        p0, p1 = _port(a, port), _port(b, TOP)
+        snap = lambda v, exact: [e for e in exact if abs(v - e) < 1e-3][:1] or [v]  # the grid's rounding off
+        pts = [p0] + [(snap(xs[i], (p0[0], p1[0]))[0], snap(ys[j], (p0[1], p1[1]))[0]) for i, j in nodes] + [p1]
+        out[k] = (_simplified(pts), port, TOP)
+    return out
+
+
+PORTS_USED = (BOTTOM, LEFT, RIGHT, TOP)
+
+
+def _simplified(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Without repeated points and the points in the middle of a straight run."""
+    out: list[tuple[float, float]] = []
+    for p in pts:
+        if out and abs(out[-1][0] - p[0]) < 1e-3 and abs(out[-1][1] - p[1]) < 1e-3:
+            continue
+        if len(out) >= 2:
+            (ax, ay), (bx, by) = out[-2], out[-1]
+            if (abs(ax - bx) < 1e-3 and abs(bx - p[0]) < 1e-3) or (abs(ay - by) < 1e-3 and abs(by - p[1]) < 1e-3):
+                out[-1] = p
+                continue
+        out.append(p)
+    return out
+
+
+def _label_at(path: list[tuple[float, float]], siblings: list[list[tuple[float, float]]], label: str,
+              free, near_end: bool = False, nth: int = 0) -> tuple[float, float]:
+    """Where a connector's label goes: just above the applet it leads to when it is the only labelled one
+    arriving there (near_end); else a little after it parts from the others leaving the same point, so that
+    one applet's labels do not cover each other (the nth of several between the same two applets further on).
+    From there, the nearest place on its own part of the path where the label covers no other connector,
+    shape or label (free(rect)), if there is one."""
+    def on(p) -> bool:
+        for s_ in siblings:
+            for (ax, ay), (bx, by) in zip(s_, s_[1:]):
+                if (abs(ax - bx) < 1e-3 and abs(p[0] - ax) < 1e-3 and min(ay, by) - 1e-3 <= p[1] <= max(ay, by) + 1e-3) or \
+                   (abs(ay - by) < 1e-3 and abs(p[1] - ay) < 1e-3 and min(ax, bx) - 1e-3 <= p[0] <= max(ax, bx) + 1e-3):
+                    return True
+        return False
+    points, travelled = [], 0.0
+    for (ax, ay), (bx, by) in zip(path, path[1:]):
+        seg = abs(bx - ax) + abs(by - ay)
+        n = max(1, int(seg / 0.05))
+        for t in range(n + 1):
+            points.append((travelled + seg * t / n, (ax + (bx - ax) * t / n, ay + (by - ay) * t / n)))
+        travelled += seg
+    parted = next((dist for dist, p in points if dist > 0.05 and not on(p)), None)
+    if near_end:
+        last = abs(path[-1][0] - path[-2][0]) + abs(path[-1][1] - path[-2][1])
+        want = travelled - (0.3 if last >= 0.45 else last / 2)
     else:
-        level = (page_h - a.bus) - by if a.bus else h / 2
-        level = max(min(level, -0.1), h + 0.3)  # between the two shapes
-        points = [(0, 0), (0, level), (w, level), (w, h)]
-        label_x, label_y = w, h + 0.2  # just above the target it leads to
+        want = (parted if parted is not None else 0.0) + 0.4 + nth * 0.28
+        want = min(want, max(travelled - 0.3, travelled / 2))
+    lines = label.split("\n")
+    w, h = max(text_width(line, 8) for line in lines) + 0.1, len(lines) * 0.14 + 0.04
+    own = [(dist, p) for dist, p in points if 0.15 <= dist <= travelled - 0.15
+           and (parted is None or dist >= parted or near_end)]
+    for dist, p in sorted(own, key=lambda dp: abs(dp[0] - want))[::2]:
+        rect = (p[0] - w / 2, p[1] - h / 2, p[0] + w / 2, p[1] + h / 2)
+        if free(rect):
+            return p
+    return min(points, key=lambda dp: abs(dp[0] - want))[1]
+
+
+def _connector_xml(cid: int, a: Box, b: Box, label: str, page_h: float, conn_master: str,
+                   path: list[tuple[float, float]], begin: int, end: int,
+                   label_at: tuple[float, float]) -> tuple[str, str]:
+    """A dynamic connector glued to a connection point of each shape, as Visio glues them, with its path."""
+    (bx, by), (ex, ey) = path[0], path[-1]
+    bx, by, ex, ey = bx, page_h - by, ex, page_h - ey
+    w, h = ex - bx, ey - by
+    if len(path) == 2:  # the master's path has three points: one left out would be taken from it (skewed lines)
+        path = [path[0], ((path[0][0] + path[1][0]) / 2, (path[0][1] + path[1][1]) / 2), path[1]]
+    points = [(x - bx, (page_h - y) - by) for x, y in path]
+    label_x, label_y = label_at[0] - bx, (page_h - label_at[1]) - by
+    glue = lambda sheet, port, axis: f"PAR(PNT(Sheet.{sheet}!Connections.X{port + 1},Sheet.{sheet}!Connections.Y{port + 1}))"
     xml = (_cell("PinX", (bx + ex) / 2) + _cell("PinY", (by + ey) / 2)
            + _cell("Width", w, "GUARD(EndX-BeginX)") + _cell("Height", h, "GUARD(EndY-BeginY)")
            + _cell("LocPinX", w / 2, "GUARD(Width*0.5)") + _cell("LocPinY", h / 2, "GUARD(Height*0.5)")
-           + _cell("BeginX", bx, "_WALKGLUE(BegTrigger,EndTrigger,WalkPreference)")
-           + _cell("BeginY", by, "_WALKGLUE(BegTrigger,EndTrigger,WalkPreference)")
-           + _cell("EndX", ex, "_WALKGLUE(EndTrigger,BegTrigger,WalkPreference)")
-           + _cell("EndY", ey, "_WALKGLUE(EndTrigger,BegTrigger,WalkPreference)")
+           + _cell("BeginX", bx, glue(a.id, begin, "X")) + _cell("BeginY", by, glue(a.id, begin, "Y"))
+           + _cell("EndX", ex, glue(b.id, end, "X")) + _cell("EndY", ey, glue(b.id, end, "Y"))
            + f"<Cell N='BegTrigger' V='2' F='_XFTRIGGER(Sheet.{a.id}!EventXFMod)'/>"
            + f"<Cell N='EndTrigger' V='2' F='_XFTRIGGER(Sheet.{b.id}!EventXFMod)'/>"
-           + "<Cell N='EndArrow' V='4'/><Cell N='ShapeRouteStyle' V='1'/>"
+           + "<Cell N='EndArrow' V='4'/><Cell N='ShapeRouteStyle' V='1'/><Cell N='ConLineRouteExt' V='1'/>"
+           + "<Cell N='TextBkgnd' V='#ffffff'/>"
            + _cell("TxtPinX", label_x, "SETATREF(Controls.TextPosition)")
            + _cell("TxtPinY", label_y, "SETATREF(Controls.TextPosition.Y)")
-           + "<Section N='Character'><Row IX='0'><Cell N='Size' V='0.1111'/></Row></Section>"
+           + f"<Section N='Character'><Row IX='0'><Cell N='Font' V='{FONT}'/><Cell N='Size' V='{LABEL_SIZE:.4f}'/>"
+             "<Cell N='Style' V='0'/></Row></Section>"
            + "<Section N='Control'><Row N='TextPosition'>" + _cell("X", label_x) + _cell("Y", label_y) + "</Row></Section>"
            + "<Section N='Geometry' IX='0'>" + "".join(
                f"<Row T='{'MoveTo' if i == 0 else 'LineTo'}' IX='{i + 1}'>" + _cell("X", px) + _cell("Y", py) + "</Row>"
                for i, (px, py) in enumerate(points)) + "</Section>")
     shape = f"<Shape ID='{cid}' Type='Shape' Master='{conn_master}'>{xml}<Text>{escape(label)}</Text></Shape>"
-    connects = (f"<Connect FromSheet='{cid}' FromCell='BeginX' FromPart='9' ToSheet='{a.id}' ToCell='PinX' ToPart='3'/>"
-                f"<Connect FromSheet='{cid}' FromCell='EndX' FromPart='12' ToSheet='{b.id}' ToCell='PinX' ToPart='3'/>")
+    connects = (f"<Connect FromSheet='{cid}' FromCell='BeginX' FromPart='9' ToSheet='{a.id}' "
+                f"ToCell='Connections.X{begin + 1}' ToPart='{100 + begin}'/>"
+                f"<Connect FromSheet='{cid}' FromCell='EndX' FromPart='12' ToSheet='{b.id}' "
+                f"ToCell='Connections.X{end + 1}' ToPart='{100 + end}'/>")
     return shape, connects
 
 
 def page_xml(d: Drawing, rect_master: str, conn_master: str) -> str:
     page_h = d.height + 1.0
     by_id = {b.id: b for b in d.boxes}
-    frames = [b for b in d.boxes if b.role == "frame"]  # behind everything
-    shapes = [_shape_xml(b, page_h) for b in frames + [b for b in d.boxes if b.role != "frame"]]
+    # Frames behind everything; the (transparent) settings boxes in front of the applets they may overlap
+    # (user, 2026-12-11), and the markers on top.
+    order = {"frame": 0, "box": 2, "marker": 3}
+    shapes = [_shape_xml(b, page_h) for b in sorted(d.boxes, key=lambda b: order.get(b.role, 1))]
     connects = []
+    routes = route(d)
+    solid = [(b.x - b.w / 2, b.y - b.h / 2, b.x + b.w / 2, b.y + b.h / 2) for b in d.boxes
+             if b.role in ("applet", "box", "start", "marker")]
+    segments = [(o, a, b) for o, (path, _, _) in enumerate(routes) for a, b in zip(path, path[1:])]
+    labels: list[tuple[float, float, float, float]] = []
+
+    def overlaps(r, q) -> bool:
+        return r[0] < q[2] and q[0] < r[2] and r[1] < q[3] and q[1] < r[3]
+
+    def free_for(k: int):
+        own = list(zip(routes[k][0], routes[k][0][1:]))
+
+        def shared(a, b) -> bool:  # another connector's segment on this one's line (drawn as one)
+            for p, q in own:
+                if abs(a[0] - b[0]) < 1e-3 and abs(p[0] - q[0]) < 1e-3 and abs(a[0] - p[0]) < 1e-3:
+                    return True
+                if abs(a[1] - b[1]) < 1e-3 and abs(p[1] - q[1]) < 1e-3 and abs(a[1] - p[1]) < 1e-3:
+                    return True
+            return False
+
+        def free(rect) -> bool:
+            if any(overlaps(rect, r) for r in solid) or any(overlaps(rect, r) for r in labels):
+                return False
+            for o, a, b in segments:
+                if o != k and overlaps(rect, (min(a[0], b[0]) - 0.01, min(a[1], b[1]) - 0.01,
+                                              max(a[0], b[0]) + 0.01, max(a[1], b[1]) + 0.01)) and not shared(a, b):
+                    return False
+            return True
+        return free
+
     cid = len(d.boxes)
-    for src, dst, label in d.links:
+    for k, (src, dst, label) in enumerate(d.links):
         cid += 1
-        s, c = _connector_xml(cid, by_id[src], by_id[dst], label, page_h, conn_master)
-        shapes.append(s)
+        path, begin, end = routes[k]
+        at = path[0]
+        if label:
+            siblings = [routes[o][0] for o, (s2, _, _) in enumerate(d.links) if o != k and s2 == src and routes[o][1] == begin]
+            arriving = [o for o, (_, d2, lab) in enumerate(d.links) if d2 == dst and lab]
+            nth = [o for o, (s2, d2, lab) in enumerate(d.links) if (s2, d2) == (src, dst) and lab].index(k)
+            at = _label_at(path, siblings, label, free_for(k), near_end=arriving == [k], nth=nth)
+            lines = label.split("\n")
+            w, h = max(text_width(line, 8) for line in lines) + 0.1, len(lines) * 0.14 + 0.04
+            labels.append((at[0] - w / 2, at[1] - h / 2, at[0] + w / 2, at[1] + h / 2))
+        s_, c = _connector_xml(cid, by_id[src], by_id[dst], label, page_h, conn_master, path, begin, end, at)
+        shapes.append(s_)
         connects.append(c)
     return (f"<?xml version='1.0' encoding='utf-8' ?><PageContents xmlns='{V_NS}' xmlns:r='{R_NS}' xml:space='preserve'>"
             f"<Shapes>{''.join(shapes)}</Shapes><Connects>{''.join(connects)}</Connects></PageContents>")
