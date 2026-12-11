@@ -879,5 +879,8 @@ def export_plan(
     }
     (out_dir / "plan.json").write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf-8")
     if not any(media_dir.iterdir()):
-        media_dir.rmdir()
+        try:
+            media_dir.rmdir()
+        except OSError:  # e.g. OneDrive made it a read-only placeholder: an empty folder left does no harm
+            pass
     return doc

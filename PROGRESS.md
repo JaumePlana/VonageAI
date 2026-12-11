@@ -2,7 +2,7 @@
 
 Goals and background: [CONTEXT.md](CONTEXT.md). Setup and usage: [README.md](README.md).
 
-## Resume here (2026-12-11, evening; NOT committed yet)
+## Resume here (2026-12-11, evening; committed and pushed)
 
 plan-to-visio look (user, 2026-12-11, two rounds), in `visio_write.py`:
 - Applets 4 x 3 cm, Data Routers 4.33 x 4.2 cm (measured in the user's designs); Calibri 10 pt regular everywhere (bold parameter names tried and dropped: the user found it odd; title/frames bold); white text on DataAnnouncer, Shim, ScheduleRouter, ACD (`WHITE_TEXT`); connector labels Calibri 8 pt.
@@ -15,7 +15,8 @@ plan-to-visio look (user, 2026-12-11, two rounds), in `visio_write.py`:
 - `route(d)`: A* on a grid of inflated obstacle edges (CLEAR 0.15 in), centres and gap middles; cost length + BEND 0.6 + CROSS 1.5 + OVERLAP 4/in along unrelated connectors; begin bottom (routers also left/right +0.2), end top, arriving downwards.
 - Labels (`_label_at` + `free_for` in `page_xml`): preferred spot (above the target if the only labelled arrival, else after parting from siblings; same-pair labels staggered), then the nearest spot on its own line clear of other connectors, shapes and placed labels.
 - Previews without Visio (not installed): PIL renderer in the session scratchpad (`preview.py`), not in the repo.
-- 471 tests pass. The Viessmann-test session expired before the final redraw: **regenerate exports/Visio-Viessmann/FRCase.vsdx and FRHotlineVoice.vsdx** after `vccflow login -a Viessmann-test` (the files there are from the first round). Offline drawings: FR Case reads back with 0 differences; FR Hotline Voice with 6, all in schedule 'FR Dispatching OT + Holidays' from the live test settings (special day 'temp'; same with the old code).
+- 471 tests pass. Redrawn live from Viessmann-test after the user relogged: `exports/Visio-Viessmann/FR Visios.vsdx`, pages "FR Hotline Voice" and "FR Case" (template: the FR design). Read-back: FR Case 0 differences; FR Hotline Voice 6, all in schedule 'FR Dispatching OT + Holidays' from the live test settings (special day 'temp'; same with the old code).
+- `export.py`: an empty media folder that cannot be removed (OneDrive made it a read-only placeholder) is left in place instead of failing the export after plan.json was written.
 
 ## Before (2026-12-11; committed and pushed)
 
