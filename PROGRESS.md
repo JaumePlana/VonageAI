@@ -16,6 +16,7 @@ plan-to-visio look (user, 2026-12-11, two rounds), in `visio_write.py`:
 - Labels (`_label_at` + `free_for` in `page_xml`): preferred spot (above the target if the only labelled arrival, else after parting from siblings; same-pair labels staggered), then the nearest spot on its own line clear of other connectors, shapes and placed labels.
 - Previews without Visio (not installed): PIL renderer in the session scratchpad (`preview.py`), not in the repo.
 - 471 tests pass. Redrawn live from Viessmann-test after the user relogged: `exports/Visio-Viessmann/FR Visios.vsdx`, pages "FR Hotline Voice" and "FR Case" (template: the FR design). Read-back: FR Case 0 differences; FR Hotline Voice 6, all in schedule 'FR Dispatching OT + Holidays' from the live test settings (special day 'temp'; same with the old code).
+- Yellow CORE shape (user, later): drawn as the designs' "Subprocess" (4 x 3 cm, a line 0.125 in inside each side, text between them; all 140 yellow shapes in the Viessmann designs are this master at 4 x 3 cm), text broken between words to fit (`wrapped`); the reader joins the lines. FR Visios redrawn live after the user relogged: same read-back results.
 - `export.py`: an empty media folder that cannot be removed (OneDrive made it a read-only placeholder) is left in place instead of failing the export after plan.json was written.
 
 ## Before (2026-12-11; committed and pushed)

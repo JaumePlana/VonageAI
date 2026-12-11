@@ -72,6 +72,7 @@ class Box:
     id: int = 0
     role: str = "box"  # applet, box, marker, frame, title, text, sample, start
     diamond: bool = False  # drawn as a diamond (Data Routers, user 2026-12-01)
+    subprocess: bool = False  # a rectangle with a line inside each side (the designs' yellow CORE shapes)
 
     def size(self, min_w: float = 0.0) -> "Box":
         """Fitted to its text (user, 2026-12-11): Calibri 10 pt widths, Visio's 4 pt margins."""
@@ -92,6 +93,26 @@ CALIBRI = (226, 326, 401, 498, 507, 715, 682, 221, 303, 303, 498, 498, 250, 306,
 def text_width(line: str, points: float = 10) -> float:
     """Inches a line takes in Calibri at that size."""
     return sum(CALIBRI[ord(c) - 32] if 32 <= ord(c) <= 126 else 525 for c in line) / 1000 * points / 72
+
+
+def wrapped(text: str, width: float) -> str:
+    """The text with its lines broken between words to fit that many inches (a word longer is left whole)."""
+    out = []
+    for line in text.split("\n"):
+        row = ""
+        for word in line.split():
+            if row and text_width(f"{row} {word}") > width:
+                out.append(row)
+                row = word
+            else:
+                row = f"{row} {word}" if row else word
+        out.append(row)
+    return "\n".join(out)
+
+
+# The designs' yellow CORE shape is Visio's "Subprocess": 4 x 3 cm, a line 0.125 in inside each side, the
+# text between them (user, 2026-12-11).
+SUBPROCESS_INSET = 0.125
 
 
 @dataclass
@@ -744,13 +765,14 @@ def _layout(d: Drawing, doc: dict, blocks: dict[str, dict], by_name: dict[str, d
         w, h = (ROUTER_W, ROUTER_H) if router else (APPLET_W, APPLET_H)
         text_box = Box(b["text"]).size() if b["text"] else None
         side_box = Box(b["side"]).size() if b["side"] else None
-        yellow = (Box(f"{a['settings'].get('TargetPlan') or ''}\n\n{a['settings']['TargetApplet']}".strip(),
-                      visio.CORE_TARGET, role="applet").size(1.8)
+        # Text broken into lines to fit the shape (user, 2026-12-11): the text block less Visio's 4 pt margins.
+        core = f"{a['settings'].get('TargetPlan') or ''}\n\n{a['settings'].get('TargetApplet') or ''}".strip()
+        yellow = (Box(wrapped(core, APPLET_W - 2 * SUBPROCESS_INSET - 0.13), visio.CORE_TARGET, w=APPLET_W,
+                      h=APPLET_H, role="applet", subprocess=True)
                   if a["type"] == "Shim" and a["settings"].get("TargetApplet") else None)
         items: list[tuple[Box, float, float]] = []
         right, bottom = w, h
         if yellow:
-            yellow.h = h
             items.append((yellow, w + 0.6, 0.0))
             b["yellow"] = yellow
             right = w + 0.6 + yellow.w
@@ -997,6 +1019,8 @@ def _shape_xml(b: Box, page_h: float) -> str:
     w, h, y = b.w, b.h, page_h - b.y
     frame = b.role == "frame"
     tw, th = (w * 0.62, h * 0.62) if b.diamond else (w, h)  # a diamond's text in its middle (centred)
+    if b.subprocess:
+        tw = w - 2 * SUBPROCESS_INSET  # between the side lines
     xml = (_cell("PinX", b.x) + _cell("PinY", y) + _cell("Width", w) + _cell("Height", h)
            + _cell("LocPinX", w / 2, "Width*0.5") + _cell("LocPinY", h / 2, "Height*0.5")
            + _cell("TxtPinX", w / 2, "Width*0.5") + _cell("TxtPinY", h / 2, "Height*0.5")
@@ -1032,6 +1056,12 @@ def _shape_xml(b: Box, page_h: float) -> str:
             + "".join(f"<Row T='{'MoveTo' if i == 0 else 'LineTo'}' IX='{i + 1}'>" + _cell("X", px * w, f"Width*{px}")
                       + _cell("Y", py * h, f"Height*{py}") + "</Row>" for i, (px, py) in enumerate(corners))
             + "</Section>")
+    if b.subprocess:  # the line inside each side
+        for ix, x, f in ((1, SUBPROCESS_INSET, f"{SUBPROCESS_INSET}"), (2, w - SUBPROCESS_INSET, f"Width-{SUBPROCESS_INSET}")):
+            xml += (f"<Section N='Geometry' IX='{ix}'><Cell N='NoFill' V='1'/><Cell N='NoLine' V='0'/>"
+                    "<Cell N='NoShow' V='0'/><Row T='MoveTo' IX='1'>"
+                    + _cell("X", x, f) + _cell("Y", 0, "Height*0") + "</Row><Row T='LineTo' IX='2'>"
+                    + _cell("X", x, f) + _cell("Y", h, "Height*1") + "</Row></Section>")
     return (f"<Shape ID='{b.id}' Type='Shape' LineStyle='3' FillStyle='3' TextStyle='3'>{xml}"
             f"<Text>{escape(b.text)}</Text></Shape>")
 

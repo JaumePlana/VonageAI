@@ -311,6 +311,16 @@ def test_the_yellow_shape_names_the_core_plan_and_applet_or_only_the_applet():
     assert visio.core_names("CORE Function: Get Case\n\nGet Token") == ("CORE Function: Get Case", "Get Token")
     assert visio.core_names("Get Token") == (None, "Get Token")
     assert visio.core_names("Get\nToken") == (None, "Get Token")  # a name over two lines is one name
+    # Drawn as the designs' "Subprocess" (4 x 3 cm, a line inside each side), the text broken to fit the shape.
+    text = visio_write.wrapped("CORE Function Set Call Recording Choice and Get Voicecall\n\n"
+                               "Check which Menu Audio File to play", 1.2)
+    assert all(visio_write.text_width(line) <= 1.2 for line in text.split("\n"))
+    assert visio.core_names(text) == ("CORE Function Set Call Recording Choice and Get Voicecall",
+                                      "Check which Menu Audio File to play")
+    box = visio_write.Box(text, visio.CORE_TARGET, 2, 2, visio_write.APPLET_W, visio_write.APPLET_H, 1,
+                          role="applet", subprocess=True)
+    xml = visio_write._shape_xml(box, 10)
+    assert xml.count("<Section N='Geometry'") == 3 and "F='Width-0.125'" in xml
 
 
 def test_an_applet_nothing_leads_to_goes_just_above_the_applets_it_leads_to():
