@@ -383,6 +383,28 @@ def cmd_visio_inspect(args: argparse.Namespace) -> None:
             print(f"  NOTE: {n}")
 
 
+def cmd_visio_preview(args: argparse.Namespace) -> None:
+    """A rough PNG of a Visio page, to check a drawing where Visio is not installed."""
+    from vccflow import visio_preview  # Pillow only when needed
+    path = Path(args.file)
+    if not path.exists():
+        raise ConfigError(f"{path} not found")
+    crop = None
+    if args.crop:
+        try:
+            crop = tuple(float(v) for v in args.crop.split(","))
+        except ValueError:
+            crop = ()
+        if len(crop) != 4:
+            raise ConfigError("--crop takes left,top,right,bottom in inches, e.g. 10,20,30,35")
+    out = Path(args.out) if args.out else path.with_name(f"{path.stem} - {args.page or 'page 1'}.png")
+    try:
+        name, (w, h) = visio_preview.render(path, out, args.page, args.dpi, crop)
+    except ValueError as e:
+        raise ConfigError(str(e))
+    print(f"Page '{name}' -> {out} ({w} x {h} px). An approximation: open the file in Visio for the real look.")
+
+
 def _account_names(args: argparse.Namespace) -> dict[str, str] | None:
     """The account's data source names (key -> friendly), read-only, to read a design's friendly names and
     Salesforce labels as the account names them; None (with a warning) without an account or when unreadable."""
@@ -955,6 +977,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--page", help="only this page")
     p.add_argument("--width", type=int, default=160, help="characters shown of each detail box (default 160)")
     p.set_defaults(func=cmd_visio_inspect)
+    p = sub.add_parser("visio-preview", help="a rough PNG of a Visio page, without Visio (offline)")
+    p.add_argument("file", help="a .vsdx file, e.g. one plan-to-visio wrote")
+    p.add_argument("--page", help="the page (default: the first)")
+    p.add_argument("--out", help="PNG to write (default: next to the file, \"<file> - <page>.png\")")
+    p.add_argument("--dpi", type=int, default=60, help="pixels per inch (default 60; 100+ to read the text)")
+    p.add_argument("--crop", help="only this part: left,top,right,bottom in inches from the page's top left")
+    p.set_defaults(func=cmd_visio_preview)
     p = sub.add_parser("visio-to-plan", help="convert a Visio design page into plan.json for import-plan (offline)")
     p.add_argument("file", help="a .vsdx file")
     p.add_argument("--page", required=True, help="the page to convert")

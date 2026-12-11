@@ -332,3 +332,20 @@ def test_an_applet_nothing_leads_to_goes_just_above_the_applets_it_leads_to():
     row = {n: i for i, layer in enumerate(visio_write._layers(doc)) for n in layer}
     assert row["Side entry"] == row["D"] - 1 == row["C"]
     assert row["A"] == 0
+
+
+def test_a_drawn_page_is_previewed_as_an_image(tmp_path):
+    from PIL import Image
+    from vccflow import visio_preview
+    d = visio_write.draw(PLAN, META, [], "TEST")
+    out = tmp_path / "out.vsdx"
+    visio_write.write(d, template(tmp_path / "t.vsdx"), out)
+    name, size = visio_preview.render(out, tmp_path / "p.png", "XX Hotline Voice", dpi=20)
+    assert name == "XX Hotline Voice" and size == (int((d.width + 2) * 20), int((d.height + 2) * 20))  # the page: the drawing and 1 in round it
+    colours = {c for _, c in Image.open(tmp_path / "p.png").getcolors(1 << 20)}
+    applet = next(b for b in d.boxes if b.role == "applet" and b.fill and b.fill not in ("#ffffff", "#000000"))
+    assert tuple(int(applet.fill[i:i + 2], 16) for i in (1, 3, 5)) in colours  # the applets in their colours
+    _, size = visio_preview.render(out, tmp_path / "c.png", dpi=10, crop=(1, 1, 5, 3))
+    assert size == (40, 20)
+    with pytest.raises(ValueError, match="No page 'Other'"):
+        visio_preview.render(out, tmp_path / "x.png", "Other")
