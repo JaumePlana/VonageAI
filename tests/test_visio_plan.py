@@ -853,3 +853,90 @@ def test_an_accounts_data_source_names_resolve_friendly_names_and_salesforce_lab
     assert s["CrmRetrievalViewModel"]["MatchDataSource"] == "MyExternalKey"
     assert any("'Service Type' -> Case|ServiceType__c" in n and "Last Agent" not in n for n in design.notes)
     assert visio_plan.key_name("Ext Key") == "Ext Key"  # only while converting for that account
+
+
+# --- user, 2026-12-14: boxes of any colour, legend colours, Collect Input wording, "Is null", long names ---
+
+PINK = "#f2dcda"
+
+
+def test_a_box_of_another_colour_without_connectors_is_a_settings_box():
+    d = Drawing()
+    a = d.applet("DataAnnouncer", "Announcer Enter Case Number", 0, 0)
+    d.add("Announcement in French:\nEnable Barge-In: yes\nAnnouncement Type: Dynamic\n"
+          "Announce From: $(zANN EnterCaseNumber)\nPlease, enter your Case Number", 2.1, 0, PINK, 2.0, 1.2)
+    m = d.applet("Menu", "Menu IVR for Dispatching", 0, -5)
+    d.add("Announcement Type: Dynamic\nAnnounce From: $(zANN MenuDispatching)\nNumber of Replays: 2\n"
+          "Enable Barge-In: no", 2.1, -5, PINK, 2.0, 1.2)
+    n = d.applet("SetDataSource", "Set No Option", 0, -10, "Data Source | Value\nOption Selected | False")
+    d.link(a, m), d.link(m, n, "No Input")
+    design = d.design()
+    got = by_name(design)
+    assert got["Announcer Enter Case Number"]["settings"]["DataSource"] == "zANN EnterCaseNumber"
+    assert got["Announcer Enter Case Number"]["settings"]["BargeIn"] is True
+    menu = got["Menu IVR for Dispatching"]
+    assert menu["settings"]["AnnouncementDataSource"] == "zANN MenuDispatching" and "createOnly" not in menu
+    assert menu["settings"]["TimeoutCount"] == 2 and menu["settings"]["BargeIn"] is False
+    assert any(f"has colour {PINK}" in n and "read as a settings box" in n for n in design.notes)
+
+
+def test_the_legend_gives_applet_colours_and_loop_counter_connectors():
+    d = Drawing()
+    d.add("Loop Counter", 100, 100, "#abcdef", 1.5, 1.2)  # a legend sample: no connector
+    a = d.applet("DataAnnouncer", "Announcer Enter Case Number", 0, 0, "Announcement Type: Dynamic\nAnnounce From: $(X)")
+    loop = d.add("Loop Case Number", 0, -5, "#abcdef", 1.5, 1.2)
+    d.add("Maximum Runs: 2", 1.6, -5, None, 1.5, 0.5)
+    b = d.applet("SetDataSource", "Set Done", 0, -10, "Data Source | Value\nDone | 1")
+    d.link(a, loop), d.link(loop, a, "Next applet"), d.link(loop, b, "Max Runs")
+    page = Page("FR Hotline Voice", d.shapes, d.connectors)
+    page.legend = visio.legend_colours([page])
+    assert page.legend == {"#abcdef": "LoopCounter"}
+    applets, notes = visio.page_applets(page)
+    loop = by_name(visio_plan.convert(page, applets, notes))["Loop Case Number"]
+    assert loop["type"] == "LoopCounter" and loop["settings"] == {"MaximumLoopCount": 2}
+    assert loop["next"] == {"NextApplet": "Announcer Enter Case Number", "NextAppletOnMaximumReached": "Set Done"}
+
+
+@pytest.mark.parametrize("labels, expected", [
+    (["Next applet after digits collected\nNext applet after maximum input prompts"], {"NextApplet": "B", "TimeoutApplet": "B"}),
+    (["digits", "No input"], {"NextApplet": "B", "TimeoutApplet": "C"}),
+    (["", "Max prompts"], {"NextApplet": "B", "TimeoutApplet": "C"}),
+    (["after collecting", "Timeout"], {"NextApplet": "B", "TimeoutApplet": "C"}),
+    (["collected", "Maximum prompts"], {"NextApplet": "B", "TimeoutApplet": "C"}),
+])
+def test_collect_input_wording_and_connectors(labels, expected):
+    d = Drawing()
+    a = d.applet("DigitStringCollection", "Collect Case Number", 0, 0,
+                 "Maximum number of digits: 16\nCollect to Data Source: CaseNumber\nMaximum input prompts: 1")
+    b = d.applet("SetDataSource", "B", -5, -5, "Data Source | Value\nX | 1")
+    c = d.applet("SetDataSource", "C", 5, -5, "Data Source | Value\nY | 1")
+    for label, target in zip(labels, (b, c)):
+        d.link(a, target, label)
+    got = by_name(d.design())["Collect Case Number"]
+    assert {k: got["settings"][k] for k in ("MaxDigitCount", "DataSource", "TimeoutCount")} == \
+        {"MaxDigitCount": "16", "DataSource": "CaseNumber", "TimeoutCount": "1"}
+    assert got["next"] == expected
+
+
+def test_a_router_with_is_null_and_an_empty_value():
+    d = Drawing()
+    r = d.add("Check Case Number", 0, 0, COLOUR["DataRouter"], 1.6, 1.6)
+    d.add("Data Source:\nCaseNumber\nIs null\nEquals:\n<empty>", 2.2, 0, None, 2.4, 1.1)
+    loop = d.applet("SetDataSource", "Set Retry", -5, -5, "Data Source | Value\nRetry | 1")
+    other = d.applet("SetDataSource", "Set Go", 5, -5, "Data Source | Value\nGo | 1")
+    d.link(r, loop, "CaseNumber Is null\nCaseNumber = <blank>"), d.link(r, other, "Default")
+    design = d.design()
+    got = by_name(design)["Check Case Number"]
+    assert [(x["LeftHandDataSource"], x["OperatorType"], x["RightHandFixedValue"]) for x in got["settings"]["RoutingRules"]] \
+        == [("CaseNumber", "is null", ""), ("CaseNumber", "equals", "")]
+    assert got["next"] == {"RoutingRules.0": "Set Retry", "RoutingRules.1": "Set Retry", "DefaultApplet": "Set Go"}
+    assert not [t for t in design.todo if "Check Case Number" in t]
+
+
+def test_a_set_failure_applet_with_a_long_name_sets_the_whole_name():
+    d = Drawing()
+    a = d.applet("SetDataSource", "Set A", 0, 0, "Data Source | Value\nA | 1")
+    b = d.applet("SetDataSource", "Set Failure Menu IVR for Dispatching Closed Callback", 0, -5)
+    d.link(a, b)
+    got = by_name(d.design())["Set Failure Menu IVR for Dispatching Closed"]
+    assert got["settings"]["DataSources"] == [{"Key": "Failure Menu IVR for Dispatching Closed Callback", "Value": "True"}]

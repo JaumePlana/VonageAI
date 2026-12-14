@@ -2,7 +2,21 @@
 
 Goals and background: [CONTEXT.md](CONTEXT.md). Setup and usage: [README.md](README.md).
 
-## Resume here (2026-12-11, evening; committed and pushed)
+## Resume here (2026-12-14; committed and pushed)
+
+**FR design vs live FR Hotline Voice (Viessmann-test, read-only), 2026-12-14**, design file saved 17:04 (Case/Order number part added: Announcer Enter Case/Order Number, Collect, Check, Loop Counters):
+- Final run (the user fixed the live failure key): 25 differences, all expected (ACD music, VA placeholders, JS save flags). Before that fix: 26, all expected but one: 18 ACD music lines, 5 VA placeholders, 2 JavaScriptDataConnectorSaveFixes; and live 'Set Failure Schedule FR Dispatching OT and Holiday' sets the old key 'Failure Schedule FR OT and Holidays' (the convention: 'Failure Schedule FR Dispatching OT and Holidays'). Notes: '+'/'and' schedule name, two failure applets cut at 50 characters differently, router order (3), "Get existing Case" letter case.
+- Live schedule "FR Dispatching OT + Holidays": weekdays and default (Closed) rolled back by the user; 12 French bank holidays added live (the design has none); a test custom day **"temp" 2026-12-14 = Open** still there (told the user).
+
+**New rules (user, 2026-12-14)**, for reading designs, comparisons, imports and copies (495 tests pass; BE, CH, LU, NL, UK designs convert exactly as before, checked against the previous code):
+- Settings boxes of any colour (FR: pink #f2dcda marks changed wording): no connector and settings text ("X: y", "X = y", "X | y") -> a box, noted (`visio.box_ids`, `looks_like_settings`).
+- Legend colours: a shape without connectors whose text is a type name ("Loop Counter") gives its fill to that type, for every page of the file (`visio.legend_colours`, `Page.legend`, `LEGEND_TYPES`). Loop Counter default colour now #fff2cc (the FR legend's light yellow; was vccflow's #00b0f0 proposal).
+- Collect Input: "Maximum number of digits:", "Collect to Data Source: X", "Maximum input prompts:"; connectors: none/"digits"/"collected"/"after collect..." = next, "No input"/"Timeout"/"Max(imum) prompts" = timeout, one per line of a label. Loop Counter: "Next applet", "Max Runs".
+- Data Router: "Is null"/"Is not null" in the box (after the data source) and on connectors ("CaseNumber Is null"); "<empty>"/"<blank>" = empty value everywhere.
+- Announcer/Menu "Enable Barge-In: yes/no" (read and drawn).
+- Names (`names.py`): "+" = "and"; an applet name cut at 50 characters (VCC's hard cut or at a whole word) = the full name. Comparisons pair such applets (note) and note settings written so; imports/copies find schedules, route plans/applets and callback plans/applets by them (note). "Set Failure X" without box sets "Failure X" with the whole (uncut) name.
+
+## Before (2026-12-11, evening; committed and pushed)
 
 plan-to-visio look (user, 2026-12-11, two rounds), in `visio_write.py`:
 - Applets 4 x 3 cm, Data Routers 4.33 x 4.2 cm (measured in the user's designs); Calibri 10 pt regular everywhere (bold parameter names tried and dropped: the user found it odd; title/frames bold); white text on DataAnnouncer, Shim, ScheduleRouter, ACD (`WHITE_TEXT`); connector labels Calibri 8 pt.

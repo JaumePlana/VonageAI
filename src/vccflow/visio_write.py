@@ -153,7 +153,9 @@ def _menu_box(a: dict, gaps: list[str]) -> str:
     s = a["settings"]
     lines = _announcement(s, "AnnouncementDataSource", a, gaps)
     lines.append(f"Number of Replays: {s.get('TimeoutCount')}")
-    for k, default in (("Timeout", 5), ("BargeIn", True)):
+    if s.get("BargeIn") is False:
+        lines.append("Enable Barge-In: no")
+    for k, default in (("Timeout", 5),):
         if s.get(k) != default:
             gaps.append(f"'{a['name']}': menu setting {k} = {s.get(k)!r} is not drawn (the conventions give {default!r})")
     return "\n".join(lines)
@@ -534,7 +536,9 @@ def draw(doc: dict, plan_meta: dict | None = None, numbers: list[dict] | None = 
         if t == "SetDataSource":
             text = _sds(a, gaps)
         elif t == "DataAnnouncer":
-            text = "\n".join(_announcement(a["settings"], "DataSource", a, gaps))
+            text = "\n".join(_announcement(a["settings"], "DataSource", a, gaps)
+                             + (["Enable Barge-In: yes"] if a["settings"].get("BargeIn") is True
+                                and a["settings"].get("AnnouncementType") != "Text" else []))
         elif t == "Menu":
             text = _menu_box(a, gaps)
         elif t == "DataRouter":

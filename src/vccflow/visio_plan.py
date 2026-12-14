@@ -18,6 +18,7 @@ from pathlib import Path
 from datetime import date
 
 from vccflow import export
+from vccflow.names import find as find_name
 from vccflow.visio import Applet, Page, Shape, applet_name, loose_boxes
 
 COUNTRY_TIMEZONES = {"FR": "Europe/Paris", "BE": "Europe/Brussels", "LU": "Europe/Luxembourg",
@@ -111,8 +112,14 @@ def _clean(v: str) -> str:
     return re.sub(r"\s+", " ", v).strip()
 
 
-# A value written as one of these is set empty ("CaseDetails_ExternalRoutingKey | empty variable", FR 2026-12-09).
-EMPTY_VALUES = ("<empty>", "empty variable")
+# A value written as one of these is set empty ("CaseDetails_ExternalRoutingKey | empty variable", FR 2026-12-09;
+# "<empty>" or "<blank>" mean a blank value, never that text: user, 2026-12-14).
+EMPTY_VALUES = ("<empty>", "<blank>", "empty variable")
+
+
+def _value(v: str) -> str:
+    """A value as written in a design: "<empty>", "<blank>" or "empty variable" is the empty value."""
+    return "" if v.strip().lower() in EMPTY_VALUES else v.strip()
 
 
 def table_rows(text: str) -> tuple[list[tuple[str, str]], list[str]]:
@@ -342,7 +349,9 @@ def set_data_source(ctx: _Context, a: Applet) -> tuple[dict, dict]:
         if r and other:
             ctx.note(a, f"lines of its table that are not a data source and value, ignored: {' '.join(other)}")
     if not rows and a.name.startswith("Set Failure "):
-        rows = [(a.name[len("Set "):], "True")]
+        # The whole name: data source names have no 50-character limit ("Set Failure Menu IVR for Dispatching
+        # Closed Callback" sets "Failure Menu IVR for Dispatching Closed Callback", FR live 2026-12-14).
+        rows = [(applet_name(a.shape.text, cut=False)[len("Set "):], "True")]
         ctx.note(a, f"no box: sets '{rows[0][0]}' to True, as the live plans' \"Set Failure\" applets do")
     elif not rows:
         ctx.todo(a, "no box gives the data sources it sets: saved without any")
@@ -379,12 +388,26 @@ def _tts(a: Applet) -> dict | None:
     return {"AnnouncementType": "Text", "Text": f.get("text", ""), "Voice": f.get("voice") or None}
 
 
+BARGE_IN = re.compile(r"^(?:Enable\s+)?Barge[- ]?In\s*:\s*(yes|no|true|false|on|off)\b", re.I)
+
+
+def _barge_in(a: Applet) -> bool | None:
+    """"Enable Barge-In: yes|no" in the applet's boxes (FR design, 2026-12-14), None if not given."""
+    for line in _lines("\n".join(a.details)):
+        m = BARGE_IN.match(line)
+        if m:
+            return m.group(1).lower() in ("yes", "true", "on")
+    return None
+
+
 def announcer(ctx: _Context, a: Applet) -> tuple[dict, dict]:
     kind, source = _announcement(ctx, a)
     settings = copy.deepcopy(ANNOUNCER_DEFAULTS)
     tts = _tts(a)
+    if _barge_in(a) is not None:
+        settings["BargeIn"] = _barge_in(a)
     if tts:
-        settings.update(tts, BargeIn=True)
+        settings.update(tts, BargeIn=True if _barge_in(a) is None else _barge_in(a))
     elif (kind or "").lower() == "dynamic" and source:
         settings["DataSource"] = source
     else:  # VCC refuses an uploaded-audio announcer without its file ("'Audio file' field is required.")
@@ -410,6 +433,8 @@ def menu(ctx: _Context, a: Applet) -> tuple[dict, dict]:
         settings["AnnouncementDataSource"] = source
     else:  # as an Announcer: VCC needs the uploaded file
         ctx.create_only[a.name] = f"announcement type {kind or 'not given'}: its audio is not in the design; upload it"
+    if _barge_in(a) is not None:
+        settings["BargeIn"] = _barge_in(a)
     replays = re.search(r"Number of Replays:\s*(\d+)", "\n".join(a.details), re.I)
     if replays:
         settings["TimeoutCount"] = int(replays.group(1))
@@ -503,7 +528,7 @@ def _numbered_rules(ctx: _Context, a: Applet) -> tuple[dict, dict] | None:
             continue
         source, operator, value, kind = parts
         data_type = DATA_TYPES[kind.lower()]
-        value = None if value == "<none>" else "" if value == "<empty>" else value
+        value = None if value == "<none>" else _value(value)
         if data_type == 3:
             rules.append({"LeftHandDataSource": source, "RightHandFixedValue": None, "RightHandFixedBooleanValue": value,
                           "DataType": 3, "OperatorType": operator})
@@ -522,6 +547,29 @@ def _numbered_rules(ctx: _Context, a: Applet) -> tuple[dict, dict] | None:
 
 
 OPERATORS = ("equals", "contains", "starts with", "ends with")
+# Rules without a value (user, 2026-12-14: "Data Source: / CaseNumber / Is null / Equals: / <empty>").
+UNARY = ("is null", "is not null")
+UNARY_LINE = re.compile(r"^(is not null|is null)$", re.I)
+
+
+def _unary_rules(text: str) -> list[tuple[str, str, bool]]:
+    """(data source, operator, before the values) of a router box's "Is null" lines: each applies to the data
+    source named on the line before it."""
+    lines = _lines(text)
+    head = next((i for i, l in enumerate(lines) if re.match(r"^Data Source:", l, re.I)), None)
+    if head is None:
+        return []
+    out, source, seen_values = [], None, False
+    for line in lines[head:]:
+        bare = re.sub(r"^Data Source:\s*", "", line, flags=re.I).strip().rstrip(",")
+        if UNARY_LINE.match(bare):
+            if source:
+                out.append((source, bare.lower(), not seen_values))
+        elif re.fullmatch(rf"(?:.*?\s)?({'|'.join(OPERATORS)})\s*:\s*(.*)", bare, re.I):
+            seen_values = True
+        elif bare and not seen_values:
+            source = key_name(bare)
+    return out
 
 
 def _router_box(text: str) -> tuple[list[str], str, list[list[str]]] | None:
@@ -542,9 +590,10 @@ def _router_box(text: str) -> tuple[list[str], str, list[list[str]]] | None:
     source_lines = ([first] if first else []) + lines[head + 1:op] + ([m.group(1)] if m.group(1) and op != head else [])
     if op == head:  # all on one line: "Data Source: X equals: a, b"
         source_lines = [re.sub(r"^Data Source:\s*", "", m.group(1), flags=re.I)]
-    sources = [key_name(x) for line in source_lines for x in (v.strip() for v in line.split(",")) if x]
-    value_lines = ([m.group(3)] if m.group(3) else []) + lines[op + 1:]
-    split = [[v.strip() for v in line.split(",") if v.strip()] for line in value_lines]
+    sources = [key_name(x) for line in source_lines for x in (v.strip() for v in line.split(","))
+               if x and not UNARY_LINE.match(x)]
+    value_lines = [line for line in ([m.group(3)] if m.group(3) else []) + lines[op + 1:] if not UNARY_LINE.match(line)]
+    split = [[_value(v) for v in line.split(",") if v.strip()] for line in value_lines]
     if len(sources) > 1 and len(split) == len(sources):
         values = split
     else:
@@ -581,7 +630,8 @@ def data_router(ctx: _Context, a: Applet) -> tuple[dict, dict]:
             ctx.todo(a, "no box gives the data source it compares, and none the plan sets matches its connectors: "
                         "rules saved without a data source")
     by_name = {s.casefold(): s for s in sources}
-    found = []  # (data source, value, target), in the connectors' order
+    unary = _unary_rules("\n".join(a.details)) if box else []
+    found = []  # (data source, operator, value, target), in the connectors' order
     nxt = {}
     for label, target in labels:
         if label.lower() == "default":
@@ -597,35 +647,55 @@ def data_router(ctx: _Context, a: Applet) -> tuple[dict, dict]:
             value = re.sub(r"\s+Default$", "", part, flags=re.I)
             if value != part:
                 nxt["DefaultApplet"] = target
+            no_value = re.fullmatch(r"(?:(.+?)\s+)?(is not null|is null)", value, re.I)
+            if no_value:  # "CaseNumber Is null"
+                named_source = (no_value.group(1) or "").strip()
+                source = by_name.get(named_source.casefold(), key_name(named_source) if named_source else sources[0])
+                found.append((source, no_value.group(2).lower(), "", target))
+                continue
             named = re.fullmatch(r"(.+?)\s*=\s*(.+)", value)
             if named and named.group(1).strip().casefold() in by_name:
-                source, value = by_name[named.group(1).strip().casefold()], named.group(2).strip()
+                source, value = by_name[named.group(1).strip().casefold()], _value(named.group(2))
             else:
+                value = _value(value)
                 source = next((s for s, vs in zip(sources, box_values)
                                if _squeeze(value) in {_squeeze(v) for v in vs}), sources[0])
-            found.append((source, value, target))
-    # The rules in the order of the box's values (user, 2026-12-09), then those the box does not list.
-    order = {(s, _squeeze(v)): i for i, (s, v) in enumerate((s, v) for s, vs in zip(sources, box_values) for v in vs)}
+            found.append((source, operator, value, target))
+    # The rules in the order of the box's values (user, 2026-12-09), then those the box does not list; "Is null"
+    # rules where the box lists them, before or after the values.
+    listed = ([(s, op, "") for s, op, before in unary if before]
+              + [(s, operator, _squeeze(v)) for s, vs in zip(sources, box_values) for v in vs]
+              + [(s, op, "") for s, op, before in unary if not before])
+    order = {k: i for i, k in enumerate(listed)}
+    for s, op, _ in unary:
+        if not any(x == s and o == op for x, o, _, _ in found):
+            ctx.todo(a, f"the box lists {s} {op}, but no connector has it: no rule")
     for s, vs in zip(sources, box_values):
-        given = {_squeeze(v): v for x, v, _ in found if x == s}
+        given = {_squeeze(v): v for x, o, v, _ in found if x == s and o == operator}
         for v in vs:
+            shown = v if v else "<empty>"
             if _squeeze(v) in given and given[_squeeze(v)] != v:
                 ctx.note(a, f"the box lists '{v}', the connector '{given[_squeeze(v)]}': the connector's value is used")
             elif _squeeze(v) not in given and box_values and any(box_values):
-                ctx.todo(a, f"the box lists {s} {operator} '{v}', but no connector has that value: no rule")
-    late = [f"'{v}'" for s, v, _ in found if (s, _squeeze(v)) not in order]
+                ctx.todo(a, f"the box lists {s} {operator} '{shown}', but no connector has that value: no rule")
+    late = [f"'{v}'" for s, o, v, _ in found if (s, o, _squeeze(v)) not in order]
     if late and order:
         ctx.note(a, f"connector values the box does not list, ruled after its values: {', '.join(late)}")
-    found.sort(key=lambda r: order.get((r[0], _squeeze(r[1])), len(order)))
+    found.sort(key=lambda r: order.get((r[0], r[1], _squeeze(r[2])), len(order)))
     rules = []
-    for source, value, target in found:
+    for source, operator, value, target in found:
+        if operator in UNARY:
+            nxt[f"RoutingRules.{len(rules)}"] = target
+            rules.append({"LeftHandDataSource": source, "RightHandFixedValue": "", "RightHandFixedBooleanValue": None,
+                          "DataType": 0, "OperatorType": operator})
+            continue
         boolean = value.lower() in ("true", "false")
         nxt[f"RoutingRules.{len(rules)}"] = target
         rules.append({"LeftHandDataSource": source, "RightHandFixedValue": "" if boolean else value,
                       "RightHandFixedBooleanValue": (value.lower() == "true") if boolean else None,
                       "DataType": 3 if boolean else 0, "OperatorType": operator})
         known = values.get(source)
-        if known and operator == "equals" and not boolean and value not in known:
+        if known and operator == "equals" and not boolean and value and value not in known:
             near = [v for v in sorted(known) if value.lower() in v.lower()]
             ctx.todo(a, f"compares {source} equals '{value}', but the design sets {source} only to "
                         f"{', '.join(repr(v) for v in sorted(known))}" + (f": maybe 'contains' is meant ({near[0]!r})"
@@ -1301,7 +1371,8 @@ def _fields(lines: list[str]) -> dict[str, str]:
 def _next_by_label(ctx: _Context, a: Applet, labels: dict[str, str], default: str = "NextApplet") -> dict:
     nxt = {}
     for label, target in a.next:
-        key = labels.get(label.strip().lower(), default if not label.strip() else None)
+        word = re.sub(r"\s+", " ", label).strip().lower()
+        key = labels.get(word, default if word in ("", "next", "next applet") else None)
         if key:
             nxt[key] = target
         else:
@@ -1334,8 +1405,10 @@ def loop_counter(ctx: _Context, a: Applet) -> tuple[dict, dict]:
     runs = _fields(_lines("\n".join(a.details))).get("maximum runs", "")
     if not runs.isdigit() or not 1 <= int(runs) <= 10:
         ctx.todo(a, f"no box \"Maximum Runs: 1-10\" (found {runs!r}): 1")
+    maximum = {w: export.LC_MAXIMUM for w in ("maximum reached", "max reached", "maximum runs", "max runs",
+                                             "maximum", "max", "next applet on maximum reached")}
     return ({"MaximumLoopCount": int(runs) if runs.isdigit() and 1 <= int(runs) <= 10 else 1},
-            _next_by_label(ctx, a, {"maximum reached": export.LC_MAXIMUM}))
+            _next_by_label(ctx, a, maximum))
 
 
 def callback(ctx: _Context, a: Applet) -> tuple[dict, dict]:
@@ -1370,21 +1443,53 @@ def bot_connector(ctx: _Context, a: Applet) -> tuple[dict, dict]:
     return settings, nxt
 
 
+# Collect Input box lines, as the designs word them (user, 2026-12-14): field -> its names.
+CI_FIELDS = {"prompt": ("prompt",),
+             "digits": ("maximum digits", "maximum number of digits", "max digits", "max number of digits"),
+             "store": ("store in", "collect to data source", "collect to", "data source"),
+             "prompts": ("input prompts", "maximum input prompts", "max input prompts", "max prompts")}
+# Its connectors: none (next applet), digits collected, no input after the maximum input prompts (user, 2026-12-14).
+CI_TIMEOUT = re.compile(r"no input|time ?out|max(imum)?\s+(input\s+)?prompts?", re.I)
+CI_NEXT = re.compile(r"digits|collected|after collect", re.I)
+
+
+def _collect_next(ctx: _Context, a: Applet) -> dict:
+    """A Collect Input's connections: a label per line may name both ("Next applet after digits collected /
+    Next applet after maximum input prompts")."""
+    nxt = {}
+    for label, target in a.next:
+        parts = _lines(label) or [""]
+        for part in parts:
+            key = ("TimeoutApplet" if CI_TIMEOUT.search(part) else "NextApplet"
+                   if not part or CI_NEXT.search(part) or part.lower() in ("next", "next applet") else None)
+            if key:
+                nxt[key] = target
+            else:
+                ctx.todo(a, f"connector '{part}' to '{target}' is not one this applet has (digits collected, "
+                            "No Input): not set")
+    return nxt
+
+
 def collect_input(ctx: _Context, a: Applet) -> tuple[dict, dict]:
-    """Collect Input: "Prompt:", "Maximum Digits:", "Store In: $(name)", "Input Prompts: Maximum|1-10",
-    "Confirm: Yes|No", "Playback:", "Confirmation:"; connectors "" (next) and "No Input"."""
-    f = _fields(_lines("\n".join(a.details)))
-    store = DATA_SOURCE.match(f.get("store in", ""))
-    prompts = f.get("input prompts", "Maximum")
-    settings = {"InitialTextToSpeak": f.get("prompt", ""), "MaxDigitCount": f.get("maximum digits", ""),
-                "CollectToDataSource": True, "DataSource": store.group(1) if store else f.get("store in", ""),
+    """Collect Input: "Prompt:", "Maximum Digits:" (or "Maximum number of digits:"), "Store In: $(name)" (or
+    "Collect to Data Source: name"), "Input Prompts: Maximum|1-10" (or "Maximum input prompts:"), "Confirm: Yes|No",
+    "Playback:", "Confirmation:"; connectors "" (next), "digits collected" and "No Input" (see _collect_next)."""
+    raw = _fields(_lines("\n".join(a.details)))
+    f = dict(raw)
+    for key, words in CI_FIELDS.items():
+        f[key] = next((raw[w] for w in words if w in raw), None)
+    stored = f["store"] or ""
+    store = DATA_SOURCE.match(stored)
+    prompts = f["prompts"] or "Maximum"
+    settings = {"InitialTextToSpeak": f["prompt"] or "", "MaxDigitCount": f["digits"] or "",
+                "CollectToDataSource": True, "DataSource": store.group(1) if store else stored,
                 "TimeoutCount": "0" if prompts.lower() == "maximum" else prompts,
                 "ConfirmInput": f.get("confirm", "no").lower() == "yes",
                 "PlaybackTextToSpeak": f.get("playback", ""), "ConfirmationTextToSpeak": f.get("confirmation", "")}
     if not settings["DataSource"]:
-        ctx.todo(a, "no \"Store In: $(data source)\" in its box, which VCC requires")
+        ctx.todo(a, "no \"Store In: $(data source)\" (or \"Collect to Data Source:\") in its box, which VCC requires")
     ctx.todo(a, "its audio files are not in the design: upload them in the portal if it plays any")
-    return settings, _next_by_label(ctx, a, {"no input": "TimeoutApplet"})
+    return settings, _collect_next(ctx, a)
 
 
 CONVERTERS = {"SetDataSource": set_data_source, "DataAnnouncer": announcer, "Menu": menu, "DataRouter": data_router,
@@ -1631,7 +1736,8 @@ def match_core_plans(design: Design, plan_names: list[str]) -> None:
         want = a["settings"]["TargetPlan"]
         if want in plan_names:
             continue
-        near = difflib.get_close_matches(want, plan_names, n=1, cutoff=0.9)
+        near = [same] if (same := find_name(want, plan_names, cut=False)) else \
+            difflib.get_close_matches(want, plan_names, n=1, cutoff=0.9)
         if near:
             a["settings"]["TargetPlan"] = near[0]
             design.notes.append(f"'{a['name']}': routes to '{near[0]}' (the design says '{want}')")

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Callable
 
 from vccflow import export
+from vccflow.names import find as find_name, why_same
 from vccflow.scoped_api import ApiError
 from vccflow.skills import GROUP_DEFAULT_MAX_TIME, GroupsClient, SkillsClient
 from vccflow.schedules import SchedulesClient
@@ -293,6 +294,11 @@ def callback_initial_targets(applets: list[dict], portal: PortalClient, log: Cal
     found: dict[str, int | None] = {}
     for a in applets:
         plan, applet = a["settings"]["CallbackInitialPlan"], a["settings"]["CallbackInitialApplet"]
+        there = find_name(plan, plans, cut=False)  # '+' is 'and' (user, 2026-12-14)
+        if there and there != plan:
+            log(f"NOTE: Callback '{a['name']}': Interaction Plan '{plan}' is '{there}' in the target account "
+                f"({why_same(plan, there)})")
+            plan = a["settings"]["CallbackInitialPlan"] = there
         matches = plans.get(plan, [])
         why = None
         if not matches:
@@ -301,6 +307,11 @@ def callback_initial_targets(applets: list[dict], portal: PortalClient, log: Cal
             why = f"the target account has {count(len(matches), 'Interaction Plan')} named '{plan}'"
         else:
             listed = portal.list_applets(matches[0]["interactionPlanId"]).get("applets", [])
+            same = find_name(applet, [x["name"] for x in listed])
+            if same and same != applet:
+                log(f"NOTE: Callback '{a['name']}': applet '{applet}' is '{same}' in the target account "
+                    f"({why_same(applet, same)})")
+                applet = a["settings"]["CallbackInitialApplet"] = same
             found[a["name"]] = next((x.get("id") for x in listed if x["name"] == applet), None)
             if found[a["name"]] is None:
                 why = f"applet '{applet}' does not exist in Interaction Plan '{plan}' of the target account"
@@ -312,13 +323,15 @@ def callback_initial_targets(applets: list[dict], portal: PortalClient, log: Cal
 
 
 def unsaved_routes(applets: list[dict], plans: list[dict], applets_of: Callable[[str], list[str]],
-                   target_plan_id: str) -> dict[str, str]:
+                   target_plan_id: str, notes: list[str] | None = None) -> dict[str, str]:
     """Route to Interaction Plan applets that cannot be saved in the target: name -> why.
 
     VCC saves one only with its Interaction Plan and applet (or its data source): not with the
     failure applet alone ("Please select an Interaction Plan."). The plan is looked up by name
-    (plans: list_plans()), then the applet by name in it (applets_of(plan ID)). The plan being
-    copied into is never offered as a target. A data source is not checked by VCC: always saved.
+    (plans: list_plans()), then the applet by name in it (applets_of(plan ID)); a name written differently
+    ('+' / 'and', an applet name cut at 50 characters: vccflow.names) is the target's, set in the applet's
+    settings, with a note. The plan being copied into is never offered as a target. A data source is not
+    checked by VCC: always saved.
     """
     by_name: dict[str, list[dict]] = {}
     for p in plans:
@@ -333,6 +346,12 @@ def unsaved_routes(applets: list[dict], plans: list[dict], applets_of: Callable[
             continue
         if s["RouteType"] != SHIM_TO_PLAN:
             continue
+        there = find_name(s["TargetPlan"], by_name, cut=False)
+        if there and there != s["TargetPlan"]:
+            if notes is not None:
+                notes.append(f"Route to Interaction Plan '{a['name']}': Interaction Plan '{s['TargetPlan']}' is "
+                             f"'{there}' in the target account ({why_same(s['TargetPlan'], there)})")
+            s["TargetPlan"] = there
         found = by_name.get(s["TargetPlan"], [])
         if not found:
             unsaved[a["name"]] = f"Interaction Plan '{s['TargetPlan']}' does not exist in the target account"
@@ -341,9 +360,17 @@ def unsaved_routes(applets: list[dict], plans: list[dict], applets_of: Callable[
         elif found[0]["interactionPlanId"] == target_plan_id:
             unsaved[a["name"]] = (f"it routes to Interaction Plan '{s['TargetPlan']}', the plan it is copied into, "
                                   "which VCC does not allow")
-        elif s["TargetApplet"] not in applets_of(found[0]["interactionPlanId"]):
-            unsaved[a["name"]] = (f"applet '{s['TargetApplet']}' does not exist in Interaction Plan "
-                                  f"'{s['TargetPlan']}' of the target account")
+        else:
+            listed = applets_of(found[0]["interactionPlanId"])
+            same = find_name(s["TargetApplet"], listed)
+            if same is None:
+                unsaved[a["name"]] = (f"applet '{s['TargetApplet']}' does not exist in Interaction Plan "
+                                      f"'{s['TargetPlan']}' of the target account")
+            elif same != s["TargetApplet"]:
+                if notes is not None:
+                    notes.append(f"Route to Interaction Plan '{a['name']}': applet '{s['TargetApplet']}' is '{same}' "
+                                 f"in Interaction Plan '{s['TargetPlan']}' ({why_same(s['TargetApplet'], same)})")
+                s["TargetApplet"] = same
     return unsaved
 
 
@@ -514,14 +541,18 @@ def plan_schedules(applets: list[dict], source: list[dict], target: list[dict]) 
             warnings.append(f"schedule '{name}' {why}{used}" if as_name == name else
                             f"schedule '{name}' {why}: it is cloned as '{as_name}'{used}")
 
-        there = by_target.get(name)
+        same = find_name(name, by_target, cut=False)  # '+' is 'and' (user, 2026-12-14)
+        there = by_target.get(same) if same else None
         if there is None:
             clone(name, "does not exist in the target account")
             continue
         have = set(there.get("targets") or [])
         missing, extra = sorted(wanted - have), sorted(have - wanted)
+        if same != name and not missing:
+            warnings.append(f"schedule '{name}' is '{same}' in the target account ({why_same(name, same)}): it is "
+                            f"used{used}")
         if not missing:
-            chosen[name] = name
+            chosen[name] = same
             if extra:
                 warnings.append(f"schedule '{name}' in the target account has more service statuses than in the source: "
                                 f"{', '.join(extra)}. Maybe a routing should be defined for them (they go to the "
@@ -763,9 +794,12 @@ def import_plan(
     routes = [a for a in applets if a["type"] == SHIM]
     unsaved = {}
     if routes:
+        route_notes: list[str] = []
         unsaved = unsaved_routes(routes, portal.list_plans(),
                                  lambda pid: [x["name"] for x in portal.list_applets(pid).get("applets", [])],
-                                 target_plan_id)
+                                 target_plan_id, route_notes)
+        for n in route_notes:
+            log(f"NOTE: {n}")
     for a in routes:
         if a["name"] in unsaved:
             failure = a.get("next", {}).get("FailureApplet")

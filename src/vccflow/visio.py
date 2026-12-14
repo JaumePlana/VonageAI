@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+from vccflow import names
+
 NS = {"v": "http://schemas.microsoft.com/office/visio/2012/main",
       "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships"}
 REL_ID = "{%s}id" % NS["r"]
@@ -38,10 +40,10 @@ VIESSMANN_COLOURS = {
     "#b418cc": "DigitStringCollection",
     "#f9c499": "VirtualAssistant",
     "#002060": "Shim",  # Route to Interaction Plan, "CORE Function: <plan>"
+    "#fff2cc": "LoopCounter",  # light yellow: in the FR design's legend since 2026-12-14
     # Not in the designs' legend: proposed by vccflow (2026-12-01) for the other types it copies; to confirm.
     "#ff99cc": "Priority",  # Queue - Set Priority
     "#ffc000": "CallRecording",
-    "#00b0f0": "LoopCounter",
     "#996633": "Callback",
     "#b1a0c7": "BotConnector",
 }
@@ -57,7 +59,7 @@ MARKER = re.compile(r"^[0-9]+$")
 # "CORE Function: X" is named "CORE Function X", as the live plans are; "+" becomes "and" (user,
 # 2026-11-30: "Schedule OT + Holidays" -> "Schedule OT and Holidays"); spaces in a row become one.
 # At most 50 characters (JPlana 2026-11-30: 50 created, 51 refused with the same message).
-NAME_MAX = 50
+NAME_MAX = names.NAME_MAX
 
 
 def _valid_char(ch: str) -> str:
@@ -96,6 +98,46 @@ class Page:
     connectors: list[tuple[str | None, str | None, str]]  # (from shape id, to shape id, label)
     connector_ends: list[tuple[float, float] | None] = field(default_factory=list)  # where each one ends
     crossed_out: list[str] = field(default_factory=list)  # texts of the shapes crossed out with an X, left out
+    legend: dict[str, str] = field(default_factory=dict)  # fill -> applet type, from the file's legends
+
+
+# The applet types a legend sample may name (its whole text), as the designs' legends word them.
+LEGEND_TYPES = {
+    "set data source": "SetDataSource", "data router": "DataRouter", "announcer": "DataAnnouncer",
+    "data announcer": "DataAnnouncer", "menu": "Menu", "schedule router": "ScheduleRouter",
+    "dial in config": "DialInConfig", "dial-in config": "DialInConfig", "skill tagger": "SkillTagger",
+    "data connector": "DataRetriever", "acd": "ACD", "acd (queue)": "ACD", "call connect router": "CallDivert",
+    "collect input": "DigitStringCollection", "virtual assistant": "VirtualAssistant",
+    "virtual agent": "VirtualAssistant", "route to interaction plan": "Shim", "priority": "Priority",
+    "queue - set priority": "Priority", "queue set priority": "Priority", "call recording": "CallRecording",
+    "loop counter": "LoopCounter", "callback": "Callback", "bot connector": "BotConnector",
+}
+# A settings box holds "<name>: <value>", "<name> = <value>" or "<name> | <value>" lines (or a "<name>:" header);
+# an applet's text is a name (user, 2026-12-14).
+SETTINGS_LINE = re.compile(r"^[^:=|]*\S[^:=|]*\s*(:|=|\|)")
+
+
+def looks_like_settings(text: str) -> bool:
+    """Whether a shape's text reads as settings rather than as a name."""
+    return any(SETTINGS_LINE.match(line.strip()) for line in text.splitlines() if line.strip())
+
+
+def connected_ids(page: Page) -> set[str]:
+    return {i for a, b, _ in page.connectors for i in (a, b) if i}
+
+
+def legend_colours(pages: list[Page]) -> dict[str, str]:
+    """Fill -> applet type from the legends of a file's pages: a shape no connector touches whose whole text
+    names an applet type ("Loop Counter", "Collect Input", "ACD (queue)"), whatever its colour (user,
+    2026-12-14: the FR design's light yellow Loop Counter, added to its legend)."""
+    found: dict[str, str] = {}
+    for page in pages:
+        touched = connected_ids(page)
+        for s in page.shapes.values():
+            kind = LEGEND_TYPES.get(re.sub(r"\s+", " ", s.text).strip().lower())
+            if kind and s.fill and s.id not in touched:
+                found.setdefault(s.fill, kind)
+    return found
 
 
 def _text(shape: ET.Element) -> str:
@@ -219,6 +261,9 @@ def read_pages(path: Path) -> list[Page]:
             crossed = _crossed_out(shapes, cells)
             out.append(Page(pg.get("Name") or pg.get("NameU"), shapes, connectors, end_points,
                             [shapes.pop(i).text for i in crossed]))
+    legend = legend_colours(out)
+    for page in out:
+        page.legend = legend
     return out
 
 
@@ -275,12 +320,13 @@ def page_pictures(path: Path, page_name: str, reach: float = 2.0) -> list[Pictur
     return sorted(out, key=lambda p: (-round(p.top, 1), p.x))
 
 
-def applet_name(text: str) -> str:
+def applet_name(text: str, cut: bool = True) -> str:
     """The applet name VCC takes for a shape's text: letters, digits and spaces only, at most NAME_MAX
-    characters (a longer name is cut at the last whole word that fits)."""
+    characters (a longer name is cut at the last whole word that fits; not with cut=False: the whole name,
+    for data sources named after the applet)."""
     name = re.sub(r"\s*\+\s*", " and ", text)
     name = re.sub(r"\s+", " ", "".join(map(_valid_char, name))).strip()
-    if len(name) > NAME_MAX:
+    if cut and len(name) > NAME_MAX:
         cut = name[:NAME_MAX + 1].rsplit(" ", 1)[0]
         name = cut if cut and len(cut) <= NAME_MAX else name[:NAME_MAX]
     return name.strip()
@@ -310,8 +356,39 @@ def loose_boxes(page: Page, applets: list[Applet]) -> list[Shape]:
     """The page's text boxes that describe no applet: the plan's header, phone numbers, lists of groups
     and skills, queue announcement legends, notes."""
     taken = {b.id for a in applets for b in a.boxes} | {a.shape.id for a in applets}
-    return [s for s in page.shapes.values()
-            if s.text and s.fill in DETAIL_FILLS and s.id not in taken]
+    boxes = box_ids(page, page_colours(page))
+    return [s for s in page.shapes.values() if s.text and s.id in boxes and s.id not in taken]
+
+
+def _lines_of(text: str) -> list[str]:
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def page_colours(page: Page, colours: dict[str, str] = VIESSMANN_COLOURS,
+                 notes: list[str] | None = None) -> dict[str, str]:
+    """The applet colours of a page: the designs' ones, with the file's legend on top."""
+    out = dict(colours)
+    for fill, kind in page.legend.items():
+        if notes is not None and out.get(fill) not in (None, kind):
+            notes.append(f"the legend gives colour {fill} to {kind} (not {out[fill]})")
+        out[fill] = kind
+    return out
+
+
+def box_ids(page: Page, colours: dict[str, str]) -> set[str]:
+    """The shapes that describe settings, not applets (user, 2026-12-14): white, transparent or another box
+    colour; or, in any colour (pink marks changed wording), no connector and settings for text ("X: y",
+    "X = y", "X | y"). A white shape with connectors is an applet only when the legend makes white one."""
+    touched = connected_ids(page)
+    out = set()
+    for s in page.shapes.values():
+        if not s.text or s.fill == CORE_TARGET:
+            continue
+        if s.fill in colours and (s.id in touched or not looks_like_settings(s.text)):
+            continue
+        if s.fill in DETAIL_FILLS or (s.id not in touched and looks_like_settings(s.text)):
+            out.add(s.id)
+    return out
 
 
 def _overlapping_labels(page: Page, by_shape: dict[str, Applet], notes: list[str],
@@ -353,6 +430,8 @@ def page_applets(page: Page, colours: dict[str, str] = VIESSMANN_COLOURS,
     """The applets a page designs, with their connections by name and their detail boxes; and the notes
     about what could not be read (unknown colours, connectors to nothing, duplicate names)."""
     notes: list[str] = []
+    colours = page_colours(page, colours, notes)
+    boxes = box_ids(page, colours)
     for text in page.crossed_out:
         if text:
             notes.append(f"crossed out, left out: '{' / '.join(text.splitlines())[:80]}'")
@@ -373,6 +452,11 @@ def page_applets(page: Page, colours: dict[str, str] = VIESSMANN_COLOURS,
             continue
         if START_TEXT.match(s.text.strip()) and not in_legend(s):
             start_shapes[s.id] = s  # any colour: the shape marking where calls come in
+            continue
+        if s.id in boxes:
+            if s.fill not in DETAIL_FILLS and s.fill not in colours:
+                notes.append(f"shape '{' / '.join(_lines_of(s.text))[:60]}' has colour {s.fill}, which is not an applet "
+                             "colour, and no connector: read as a settings box")
             continue
         if s.fill in colours:
             name = applet_name(s.text)
@@ -416,7 +500,7 @@ def page_applets(page: Page, colours: dict[str, str] = VIESSMANN_COLOURS,
                          "attached at both ends")
     # Each detail box goes to the nearest applet; a numbered marker only to the applet it sits on.
     for s in page.shapes.values():
-        if s.text and s.fill in DETAIL_FILLS and applets and s.id not in start_shapes:
+        if s.text and s.id in boxes and applets and s.id not in start_shapes:
             best = min(applets.values(), key=lambda a: _distance(a.shape, s))
             reach = 0.0 if is_marker(s) else near
             if _distance(best.shape, s) <= reach:

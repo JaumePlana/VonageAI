@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from vccflow import export, importer, textcheck
+from vccflow.names import plus_as_and, same_name, why_same
 from vccflow.portal import ACD_LABELS, PortalClient, skill_description
 
 # Settings whose values may hold credentials: report that they differ, not their values.
@@ -103,6 +104,11 @@ def _setting_findings(applet: str, kind: str | None, a: Any, b: Any, report: dic
             report["differences"].append(_about(applet, kind, f"{what} {path} differs (values hidden: may hold credentials)"))
         elif _case_only(x, y):
             report["notes"].append(_about(applet, kind, f"{what} {path} differs only in letter case: {_show(x)} / {_show(y)}"))
+        elif isinstance(x, str) and isinstance(y, str) and (
+                plus_as_and(x).lower() == plus_as_and(y).lower()
+                or ("Applet" in path and same_name(x, y))):  # user, 2026-12-14: '+' is 'and'; cut applet names
+            report["notes"].append(_about(applet, kind, f"{what} {path} is the same name written differently "
+                                                        f"({why_same(x.lower(), y.lower())}): {_show(x)} / {_show(y)}"))
         else:
             report["differences"].append(_about(applet, kind, f"{what} {path}: source {_show(x)} | target {_show(y)}"))
 
@@ -223,9 +229,42 @@ def _reordered_rules(a: dict, b: dict) -> bool:
     return all(_exclusive(r, q) for i, r in enumerate(x) for q in x[i + 1:] if pos[r] > pos[q])
 
 
+def pair_names(source: list[str], target: list[str]) -> dict[str, str]:
+    """Target name -> source name for applets only one side has by name that are the same name written
+    differently ('+' / 'and', a cut at VCC's 50 characters): each paired only when the match is unique."""
+    only_s = [n for n in source if n not in set(target)]
+    only_t = [n for n in target if n not in set(source)]
+    pairs = {}
+    for t in only_t:
+        found = [n for n in only_s if same_name(n, t)]
+        if len(found) == 1 and [x for x in only_t if same_name(found[0], x)] == [t]:
+            pairs[t] = found[0]
+    return pairs
+
+
+def _renamed(doc: dict, renames: dict[str, str]) -> dict:
+    """A copy of a document with its applets renamed (and every connection to them)."""
+    if not renames:
+        return doc
+    doc = json.loads(json.dumps(doc, default=str))
+    for a in doc["applets"]:
+        a["name"] = renames.get(a["name"], a["name"])
+        a["next"] = {k: renames.get(v, v) for k, v in (a.get("next") or {}).items()}
+    plan = doc.get("plan") or {}
+    if plan.get("initialApplet") in renames:
+        plan["initialApplet"] = renames[plan["initialApplet"]]
+    return doc
+
+
 def compare_docs(source: dict, target: dict) -> dict:
     """Return {"differences": [...], "problems": [...], "notes": [...]} for two read_plan() documents."""
     report: dict[str, list[str]] = {"differences": [], "problems": [], "notes": []}
+    renames = pair_names([a["name"] for a in source["applets"]], [a["name"] for a in target["applets"]])
+    kinds = {a["name"]: a.get("kind") for a in source["applets"]}
+    for t, s in sorted(renames.items(), key=lambda x: x[1]):
+        report["notes"].append(_about(s, kinds.get(s), f"is named '{t}' in the target: the same name "
+                                                       f"({why_same(s, t)})"))
+    target = _renamed(target, renames)
     src = {a["name"]: a for a in source["applets"]}
     dst = {a["name"]: a for a in target["applets"]}
 
