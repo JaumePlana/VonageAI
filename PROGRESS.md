@@ -2,7 +2,19 @@
 
 Goals and background: [CONTEXT.md](CONTEXT.md). Setup and usage: [README.md](README.md).
 
-## Resume here (2026-12-14; committed and pushed)
+## Resume here (2026-12-14, evening; committed and pushed)
+
+**Next (user, for 2026-12-15)**, both changes in the FR design / Viessmann-test, then update the FR UAT sheet again the same way (merge.py approach: "Retest planned" + what changed in Notes, column K; the user liked both):
+1. Loop Counters "Loop Case Number" / "Loop Order Number": the Announcer + Collect Input must run at most twice. Today MaximumLoopCount = 2 and the generator reads it as 3 asks (first ask, then tries 1 and 2 of 2, then maximum reached); check how VCC counts before choosing the value (probably 1).
+2. Transfer to Dispatching: must not offer the Dispatching menu (no Case/Order number entry). Today "Check Queuename for Transfer" -> "Set IVR Selection Dispatching" -> "Menu IVR for Dispatching".
+
+
+**FR UAT sheet updated in the testers' copy (user, 2026-12-14)**: `exports/Tests-Viessmann/Vonage_SCV FR UAT TestSheet.xlsx` (their copy backed up as `... backup 2026-12-14.xlsx`; change list `FR UAT TestSheet changes 2026-12-14.txt`). Generated from live FR Hotline Voice with the test day "temp" left out, then merged into the testers' workbook by a scratch script (merge.py, not in the repo): test sheets rebuilt from the generation with the testers' columns I..U carried over; unchanged 5 and wording/names-only 54 keep their status (changed cells yellow: French texts replacing English placeholders, schedule renamed, "Follow Up" -> "FollowUp"); 45 changed -> "Retest planned" (the sheet's list has no "Retest") with a note in column K (28 by the new Dispatching menu, 16 transfers: existing Case not searched as FlowType = Transfer skips Get Existing Case, Schedule TC 9 renamed failure applet); 14 new without status (Dispatching_Menu 5, Collect Case/Order Number 3 each, Technical_Failures 3); the testers' own Priority TC 2, Issue List, Change Request, IVR Flow and "Salesforce UI + Processes" kept; their test data (serial number 7419305901087109) kept; progress rows added for the 3 new sheets.
+- Noticed: a call transferred to Dispatching ("Check Queuename for Transfer" -> Set IVR Selection Dispatching) now hears the Dispatching menu and the Case number entry (told the user).
+- Audio Library (Viessmann-test, read-only): FR/FR/MenuIVRForDispatching.wav, AnnouncerEnterCaseNumber.wav, AnnouncerEnterOrderNumber.wav missing (AnnouncerServiceBusy.wav too, but no Service queue reaches Announcer Busy).
+- `uat_tests` fixes: schedules found by '+'/'and' (`Schedules`), "is null"/"is not null" evaluated, a Collect Input sets its data source ("the digits entered" or empty), Collect Input tests with retries (nothing then a value; nothing each time up to the Loop Counter's maximum), Loop Counter steps, a Collect Input without prompt says the announcement before asks, "Enable Barge-In" not read as spoken text, callback request chain ignores failure connections and only menus with a choice are subject menus, design differences pair names by the name rules. 498 tests pass.
+
+## Before (2026-12-14; committed and pushed)
 
 **FR design vs live FR Hotline Voice (Viessmann-test, read-only), 2026-12-14**, design file saved 17:04 (Case/Order number part added: Announcer Enter Case/Order Number, Collect, Check, Loop Counters):
 - Final run (the user fixed the live failure key): 25 differences, all expected (ACD music, VA placeholders, JS save flags). Before that fix: 26, all expected but one: 18 ACD music lines, 5 VA placeholders, 2 JavaScriptDataConnectorSaveFixes; and live 'Set Failure Schedule FR Dispatching OT and Holiday' sets the old key 'Failure Schedule FR OT and Holidays' (the convention: 'Failure Schedule FR Dispatching OT and Holidays'). Notes: '+'/'and' schedule name, two failure applets cut at 50 characters differently, router order (3), "Get existing Case" letter case.

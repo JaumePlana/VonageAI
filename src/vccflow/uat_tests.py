@@ -51,6 +51,7 @@ from datetime import date
 from pathlib import Path
 
 from vccflow import export, visio, visio_plan
+from vccflow.names import find as find_name
 
 # ------------------------------------------------------------------ reading what the caller hears
 
@@ -60,7 +61,7 @@ COUNTRY_LANGUAGE = {"FR": "French", "UK": "English", "GB": "English", "DE": "Ger
                     "IT": "Italian", "ES": "Spanish", "NL": "Dutch", "PL": "Polish"}
 LANG_HEADER = re.compile(r"^(one\s+)?announcement\s+in\s+([^:(]+?)\s*(\((?:based on|depending)[^)]*\))?\s*:?\s*$", re.I)
 TECHNICAL_LINE = re.compile(r"^(announcement type|announce from|number of replays|or\s+\$\(|if\s|value of\b|"
-                            r"data ?source|queue announcements)", re.I)
+                            r"data ?source|queue announcements|(enable\s+)?barge[- ]?in\s*:)", re.I)
 PLACEHOLDER = re.compile(r"^<\s*text in (\w+)\s*>$", re.I)
 
 
@@ -299,6 +300,10 @@ def evaluate(rule: dict, state: dict) -> bool | None:
     """A Data Router rule against the data sources known; None when the plan does not decide it."""
     left = state.get(rule.get("LeftHandDataSource") or "")
     op = _operator(rule.get("OperatorType"))
+    if op in ("isnull", "isnotnull"):  # no value: an empty one counts too (CaseNumber after no digits)
+        if left is None or not known(left):
+            return None
+        return (not left.strip()) == (op == "isnull")
     if op in ("isempty", "isnotempty", "hasvalue", "hasnovalue"):
         if left is None or not known(left):
             return None
@@ -340,12 +345,28 @@ def _choice_keys(nxt: dict) -> list[str]:
                   key=lambda k: order.index(k[8:]) if k[8:] in order else 99)
 
 
+class Schedules(dict):
+    """Schedule definitions by name; a name written differently ('+' / 'and') finds its schedule too (user,
+    2026-12-14: the design's "FR Dispatching OT and Holidays" is the account's "FR Dispatching OT + Holidays")."""
+
+    def __init__(self, schedules: list[dict]):
+        super().__init__((s["name"], s) for s in schedules)
+
+    def get(self, name, default=None):
+        found = find_name(name or "", list(self), cut=False)
+        return self[found] if found else default
+
+
+# What a Collect Input stores when the caller enters digits (a known, non-empty value).
+DIGITS = "the digits entered"
+
+
 class Plan:
     def __init__(self, doc: dict):
         self.doc = doc
         self.applets = {a["name"]: a for a in doc["applets"]}
         self.initial = (doc.get("plan") or {}).get("initialApplet")
-        self.schedules = {s["name"]: s for s in (doc.get("requires") or {}).get("schedules") or []}
+        self.schedules = Schedules((doc.get("requires") or {}).get("schedules") or [])
         self.guessed_initial = False
         if not self.initial and self.applets:
             # No initial applet (a design whose start the conversion cannot tell): the applet no connection
@@ -447,6 +468,8 @@ class Plan:
                 forks.append((name, v, options))
             if key is None:
                 key = default
+            if a["type"] == "DigitStringCollection" and (a.get("settings") or {}).get("DataSource"):
+                state[a["settings"]["DataSource"]] = DIGITS if key == "NextApplet" else ""
             hops.append(Hop(name, a["type"], key, dict(state), v, len(options) > 1))
             if key in ENDINGS:
                 break
@@ -796,6 +819,10 @@ class Builder:
                 variant = "noinput" if h.key == "TimeoutApplet" else how.get(h.applet, "entered")
                 prompt = s.get("InitialTextToSpeak") or ""
                 text = self.heard(h.applet, h.state) if h.applet in self.src.applets else f'"{prompt}"'
+                before = call.hops[i - 1] if i else None
+                if not prompt and not self.spoken_boxes(h.applet) and before is not None and before.type == "DataAnnouncer":
+                    text = (f"No prompt of its own: '{before.applet}' has just asked for it. The caller types the digits "
+                            "and ends with #.")
                 steps.append((f"{h.applet}: " + ("do not enter anything" if variant == "noinput" else "enter a value"),
                               "", "" if variant == "noinput" else f"A value for {s.get('DataSource')}",
                               text + ("\nAfter the prompts without input the call continues." if variant == "noinput"
@@ -811,6 +838,15 @@ class Builder:
             elif h.type == "BotConnector":
                 steps.append((f"Bot: {h.applet}", "", "", f"The caller talks to the bot; it ends with "
                               f"{h.key.replace('AgentForce_', '').replace('Applet', '')}.", "VCC"))
+            elif h.type == "LoopCounter":
+                runs = int(s.get("MaximumLoopCount") or 1)
+                if h.key == export.LC_MAXIMUM:
+                    after = (a.get("next") or {}).get(export.LC_MAXIMUM)
+                    steps.append((f"{h.applet}: maximum reached", "", "", f"After {runs} tries the caller is not asked "
+                                  f"again: the call goes on ('{after}').", "VCC"))
+                else:
+                    steps.append((f"{h.applet}: try {h.visit} of {runs}", "", "",
+                                  "The caller is asked again.", "VCC"))
             elif h.key == "loop":
                 steps.append(("Repeat", "", "", f"'{h.applet}' is reached again: the call loops.", "VCC"))
         return steps
@@ -1344,8 +1380,21 @@ class Builder:
             if base is None:
                 continue
             self.tc(name, f"{name}: the caller enters a value", self.full(base, {name: "entered"}), [base])
-            if "TimeoutApplet" in a["next"]:
-                c = self.walk(base.number, {**base.picks, (name, base.hop(name).visit): "TimeoutApplet"})
+            if "TimeoutApplet" not in a["next"]:
+                continue
+            first = base.hop(name).visit
+            c = self.walk(base.number, {**base.picks, (name, first): "TimeoutApplet"})
+            again = [h for h in c.hops if h.applet == name]
+            if len(again) > 1:  # asked again (a Loop Counter): a value the second time, then never a value
+                self.tc(name, f"{name}: the caller enters nothing, then a value when asked again", self.full(c), [c])
+                picks = dict(base.picks)
+                for v in range(first, first + 10):
+                    picks[(name, v)] = "TimeoutApplet"
+                    c = self.walk(base.number, picks)
+                    if sum(h.applet == name for h in c.hops) <= v:
+                        break
+                self.tc(name, f"{name}: the caller enters nothing each time it is asked", self.full(c), [c], "Medium")
+            else:
                 self.tc(name, f"{name}: the caller enters nothing", self.full(c), [c])
 
     def callback_tests(self) -> None:
@@ -1362,14 +1411,18 @@ class Builder:
         while changed:
             changed = False
             for n, a in self.plan.applets.items():
-                nxt = set((a.get("next") or {}).values())
+                # a failure connection does not make an applet less part of the request (FR 2026-12-14: the
+                # closed-hours menu's failure applet ends the call)
+                nxt = {t for k, t in (a.get("next") or {}).items() if k not in TECHNICAL_KEYS}
                 if n not in chain and a["type"] not in ("ACD", "ScheduleRouter") and nxt and nxt <= chain:
                     chain.add(n)
                     changed = True
         entries = [(n, k) for n, a in self.plan.applets.items() if n not in chain
                    for k, t in (a.get("next") or {}).items() if t in chain]
         entries.sort(key=lambda e: self.applet(e[0])["type"] != "ScheduleRouter")  # the simplest way in first
-        menus = [n for n in chain if self.applet(n)["type"] == "Menu"]
+        # the menus that choose (the subject); a one-option menu offering the callback is a way in, not a choice
+        menus = sorted(n for n in chain if self.applet(n)["type"] == "Menu"
+                       and len(self.plan.options(self.applet(n), {}, 1)[0]) > 1)
         sheet = "Callback_Request"
         for i, (name, key) in enumerate(entries):
             base = next((c for c in self.mains() if c.passes(name)), None)
@@ -1918,7 +1971,7 @@ def design_differences(design: dict, live: dict, where: str) -> list[dict]:
             "ACD": ("MaxQueueLength", "BreakoutAvailable", "QueueTimeoutAsSeconds", "NoAnswerTimeoutAsSeconds",
                     *ANNOUNCEMENT_SLOTS, "SubsequentAnnouncementDynamic")}
     for name, d in d_applets.items():
-        l_ = l_applets.get(name)
+        l_ = l_applets.get(find_name(name, list(l_applets)) or name)  # '+' / 'and', names cut at 50 characters
         if l_ is None:
             out.append({"applet": name, "topic": f"{name}: not in the live plan", "design": f"Applet '{name}'.",
                         "remark": f"{where}: no applet of that name.", "status": "Open", "tests": ""})
@@ -1943,11 +1996,11 @@ def design_differences(design: dict, live: dict, where: str) -> list[dict]:
             if d["type"] == "DataRouter" and k.startswith("RoutingRules."):
                 continue
             a, b = (d.get("next") or {}).get(k), (l_.get("next") or {}).get(k)
-            if a != b:
+            if a != b and not (a and b and find_name(a, [b])):
                 out.append({"applet": name, "topic": f"{name}: connection {k}", "design": str(a or "(none)"),
                             "remark": f"{where}: {b or '(none)'}", "status": "Open", "tests": ""})
     for s in design.get("requires", {}).get("schedules") or []:
-        ls = next((x for x in live.get("requires", {}).get("schedules") or [] if x["name"] == s["name"]), None)
+        ls = Schedules(live.get("requires", {}).get("schedules") or []).get(s["name"])
         if ls is None:
             continue
         a = [w.when for w in schedule_windows(s) if w.kind == "open"]

@@ -3,6 +3,7 @@ from pathlib import Path
 import openpyxl
 
 from vccflow import uat_tests as u
+from vccflow import uat_tests
 from vccflow.visio_plan import Design
 
 
@@ -186,3 +187,47 @@ def test_option_names_come_from_the_applets_the_keys_lead_to_and_empty_case_fiel
     assert b.target_labels("M") == {"1": "Order", "2": "Offer", "3": "FollowUp"}
     assert b.case_fields({"CaseDetails_ExternalRoutingKey": "", "CaseDetails_Subject": "Callback Other"}) == [
         "- External Routing Key empty", "- Subject = Callback Other"]
+
+
+# --- user, 2026-12-14: Case number entry with retries, "Is null", schedules written with '+' / 'and' ---
+
+def _collect_plan():
+    def sds(name, nxt, **kv):
+        return {"name": name, "type": "SetDataSource", "next": {"NextApplet": nxt} if nxt else {},
+                "settings": {"DataSources": [{"Key": k, "Value": v} for k, v in kv.items()]}}
+    return {"plan": {"initialApplet": "Ask"}, "requires": {"schedules": [{"name": "OT + Holidays", "targets": ["Open"]}]},
+            "applets": [
+                {"name": "Ask", "type": "DataAnnouncer", "settings": {}, "next": {"NextAppletSuccess": "Collect"}},
+                {"name": "Collect", "type": "DigitStringCollection", "settings": {"DataSource": "CaseNumber"},
+                 "next": {"NextApplet": "Check", "TimeoutApplet": "Check"}},
+                {"name": "Check", "type": "DataRouter", "next": {"RoutingRules.0": "Loop", "DefaultApplet": "Done"},
+                 "settings": {"RoutingRules": [{"LeftHandDataSource": "CaseNumber", "OperatorType": "is null",
+                                                "RightHandFixedValue": "", "DataType": 0}]}},
+                {"name": "Loop", "type": "LoopCounter", "settings": {"MaximumLoopCount": 2},
+                 "next": {"NextApplet": "Ask", "NextAppletOnMaximumReached": "Done"}},
+                sds("Done", None, X="1")]}
+
+
+def test_digits_entered_skip_the_retry_and_none_reach_the_loop_maximum():
+    plan = uat_tests.Plan(_collect_plan())
+    entered = plan.walk({}, {}, {})
+    assert [h.applet for h in entered.hops] == ["Ask", "Collect", "Check", "Done"]
+    assert entered.hop("Collect").state["CaseNumber"] == uat_tests.DIGITS
+    never = plan.walk({}, {}, {("Collect", v): "TimeoutApplet" for v in (1, 2, 3)})
+    assert [h.applet for h in never.hops] == ["Ask", "Collect", "Check", "Loop"] * 3 + ["Done"]
+    assert never.hops[-2].key == "NextAppletOnMaximumReached"
+
+
+def test_is_null_rules_and_schedules_written_with_plus():
+    rule = {"LeftHandDataSource": "A", "OperatorType": "is null"}
+    assert uat_tests.evaluate(rule, {"A": ""}) is True and uat_tests.evaluate(rule, {"A": "12"}) is False
+    assert uat_tests.evaluate({**rule, "OperatorType": "is not null"}, {"A": "12"}) is True
+    assert uat_tests.evaluate(rule, {}) is None
+    plan = uat_tests.Plan(_collect_plan())
+    assert plan.schedules.get("OT and Holidays")["name"] == "OT + Holidays"
+
+
+def test_spoken_text_leaves_out_the_barge_in_line():
+    sp = uat_tests.spoken(["Announcement in French:\nEnable Barge-In: yes\nAnnouncement Type: Dynamic\n"
+                           "Announce From: $(zANN X)\nPlease, enter your Case Number"])
+    assert sp.parts == [("French", "Please, enter your Case Number")]
