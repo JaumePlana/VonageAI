@@ -275,3 +275,40 @@ def test_router_rules_in_an_order_that_changes_the_routing_are_a_difference():
     c = plan(applets=[_router([("Q", "equals", "a"), ("T", "equals", "x")], ["A", "B"])])
     d = plan(applets=[_router([("T", "equals", "x"), ("Q", "equals", "a")], ["B", "A"])])
     assert compare_docs(c, d)["differences"]  # a call can have Q = a and T = x
+
+
+def _compare_routers(a, b):
+    return compare_docs(plan(applets=[_router(*a)]), plan(applets=[_router(*b)]))
+
+
+def test_a_router_rule_more_is_one_difference():
+    """User, 2026-12-15: rules are compared by their condition, not by their position."""
+    rules = [("Team", "equals", "a"), ("Team", "equals", "b"), ("Team", "equals", "c")]
+    report = _compare_routers((rules, ["A", "B", "C"]), ([("Nr", "equals", "1"), *rules], ["N", "A", "B", "C"]))
+    assert [d for d in report["differences"] if d.applet == "R"] == [
+        "'R' rule 'Nr equals 1' to 'N' is only in the target (rule 1 of 4)"]
+
+
+def test_a_router_rule_with_another_number_to_the_same_applet():
+    report = _compare_routers(([("Nr", "equals", "1"), ("T", "equals", "x")], ["N", "X"]),
+                              ([("T", "equals", "x"), ("Nr", "equals", "2")], ["X", "N"]))
+    text = [d for d in report["differences"] if d.applet == "R"]
+    assert text[0] == "'R' rule to 'N' has another condition: source 'Nr equals 1' | target 'Nr equals 2'"
+    assert len(text) == 2 and "in another order, which matters" in text[1]  # T = x and the number: both can match
+
+
+def test_router_order_with_starts_with():
+    same = _compare_routers(([("G", "starts with", "DE Sales"), ("G", "starts with", "DE Pro")], ["S", "P"]),
+                            ([("G", "starts with", "DE Pro"), ("G", "starts with", "DE Sales")], ["P", "S"]))
+    assert not [d for d in same["differences"] if d.applet == "R"]
+    other = _compare_routers(([("T", "equals", "AT Tech"), ("T", "starts with", "AT")], ["T", "S"]),
+                             ([("T", "starts with", "AT"), ("T", "equals", "AT Tech")], ["S", "T"]))
+    assert [d for d in other["differences"] if d.applet == "R"] == [
+        "'R' has the same rules in another order, which matters for a call that matches two of them: "
+        "'T equals AT Tech' is before 'T starts with AT' in the source and after it in the target"]
+
+
+def test_a_router_condition_in_another_letter_case_is_a_note():
+    report = _compare_routers(([("Team", "equals", "FR Service")], ["A"]), ([("Team", "equals", "fr service")], ["A"]))
+    assert not [d for d in report["differences"] if d.applet == "R"]
+    assert any("is the same written differently" in n for n in report["notes"])

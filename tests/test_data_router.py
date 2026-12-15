@@ -299,17 +299,18 @@ def doc_with(router, account="A"):
 
 def test_compare_reports_changed_rules_and_paths_in_both_directions():
     a, b = exported(), exported()
-    b["settings"]["RoutingRules"][2]["OperatorType"] = "equals"
+    b["settings"]["RoutingRules"][3]["OperatorType"] = "contains"
     b["next"]["RoutingRules.1"] = "ANN Audio"
     del b["next"]["RoutingRules.5"]
     report = compare_docs(doc_with(a), doc_with(b))
     text = "\n".join(report["differences"])
-    assert "'DR Sample' setting RoutingRules[2].OperatorType: source not equals | target equals" in text
-    assert "'DR Sample' path RoutingRules.1 is different: source 'DC Get Salesforce' | target 'ANN Audio'" in text
-    assert "'DR Sample' path RoutingRules.5 is missing in the target" in text
+    assert "rule 'CallTopic equals $(CallReason)' goes to another applet: source 'DC Get Salesforce' | target 'ANN Audio'" in text
+    assert "rule 'VoiceCall_ID is or is after $(callcenterid)' goes to another applet: source 'ANN Audio' | target (no applet)" in text
+    assert "rule to 'ANN Audio' has another condition: source 'VoiceCall|Id does not contain abc' | target 'VoiceCall|Id contains abc'" in text
+    assert len(report["differences"]) == 3
     back = "\n".join(compare_docs(doc_with(b), doc_with(a))["differences"])
-    assert "RoutingRules[2].OperatorType: source equals | target not equals" in back
-    assert "path RoutingRules.5 is missing in the source" in back
+    assert "source 'VoiceCall|Id contains abc' | target 'VoiceCall|Id does not contain abc'" in back
+    assert "source (no applet) | target 'ANN Audio'" in back
     assert not any("editor page fields" in n for n in report["notes"])
 
 
@@ -322,6 +323,14 @@ def test_compare_reports_an_added_rule():
     b = exported()
     b["settings"]["RoutingRules"].append({**b["settings"]["RoutingRules"][0], "RightHandFixedValue": "Other"})
     b["next"]["RoutingRules.6"] = "ANN Audio"
-    text = "\n".join(compare_docs(doc_with(exported()), doc_with(b))["differences"])
-    # A rule refers to $(accessToken), so the changed list's values are hidden as possible credentials.
-    assert "setting RoutingRules differs (values hidden" in text and "path RoutingRules.6 is missing in the source" in text
+    assert compare_docs(doc_with(exported()), doc_with(b))["differences"] == [
+        "'DR Sample' rule 'CallTopic equals Other' to 'ANN Audio' is only in the target (rule 7 of 7)"]
+
+
+def test_compare_hides_rule_values_that_may_hold_credentials():
+    b = exported()
+    del b["settings"]["RoutingRules"][2]
+    b["next"] = {"RoutingRules.0": RULES[0]["RouteToApplet"], "RoutingRules.1": RULES[1]["RouteToApplet"],
+                 **{f"RoutingRules.{i - 1}": RULES[i]["RouteToApplet"] for i in (3, 4, 5)}, "DefaultApplet": DEFAULT}
+    diffs = compare_docs(doc_with(exported()), doc_with(b))["differences"]
+    assert len(diffs) == 1 and "value hidden" in diffs[0] and "accessToken" not in diffs[0]

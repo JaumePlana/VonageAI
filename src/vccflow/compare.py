@@ -199,34 +199,123 @@ def _outbound_clid_findings(source: dict, target: dict, report: dict) -> None:
         report["differences"].append(text)
 
 
-def _router_rules(a: dict) -> list[tuple[str, str]]:
-    """A Data Router's rules, each as (rule, where it goes), in order."""
-    rules = (a.get("settings") or {}).get("RoutingRules") or []
-    nxt = a.get("next") or {}
-    return [(json.dumps(r, sort_keys=True), nxt.get(f"RoutingRules.{i}", "")) for i, r in enumerate(rules)]
+def _condition(rule: dict) -> str:
+    """A Data Router rule without where it goes, as a key: empty values and look-alike spaces do not count."""
+    return json.dumps({k: _norm(v) for k, v in rule.items() if not _is_empty(v)}, sort_keys=True)
 
 
-def _exclusive(x: tuple[str, str], y: tuple[str, str]) -> bool:
-    """Whether two rules never both match a call, or go to the same applet: their order does not matter."""
-    if x[1] == y[1]:
-        return True
-    a, b = json.loads(x[0]), json.loads(y[0])
-    return (a.get("OperatorType") == b.get("OperatorType") == "equals"
-            and a.get("LeftHandDataSource") == b.get("LeftHandDataSource")
-            and (a.get("RightHandFixedValue"), a.get("RightHandFixedBooleanValue"))
-            != (b.get("RightHandFixedValue"), b.get("RightHandFixedBooleanValue")))
+def _rule_value(rule: dict) -> Any:
+    value = rule.get("RightHandFixedValue")
+    return rule.get("RightHandFixedBooleanValue") if _is_empty(value) else value
 
 
-def _reordered_rules(a: dict, b: dict) -> bool:
-    """Whether two Data Routers have the same rules, to the same applets, in an order that changes nothing: a
-    design's box gives the order (user, 2026-12-09), VCC keeps the one they were saved in."""
-    x, y = _router_rules(a), _router_rules(b)
-    if x == y or sorted(x) != sorted(y):
+def _rule_text(rule: dict) -> str:
+    """"Team starts with AT"; a value that may hold credentials is hidden."""
+    value = _rule_value(rule)
+    shown = "" if _is_empty(value) else "(value hidden: may hold credentials)" if SENSITIVE.search(str(value)) \
+        else _show(_norm(value))
+    return f"{rule.get('LeftHandDataSource') or '(no data source)'} {rule.get('OperatorType') or 'equals'} {shown}".strip()
+
+
+def _exclusive(a: dict, b: dict) -> bool:
+    """Whether no call can match both rules: the same data source equal to two texts, or starting with two that
+    do not start with each other. Letter case and data sources in the values leave it open."""
+    source = str(a.get("LeftHandDataSource") or "").lower()
+    if not source or source != str(b.get("LeftHandDataSource") or "").lower():
         return False
-    pos = {r: i for i, r in enumerate(y)}
-    if len(pos) != len(y):
+    if a.get("DataType") != b.get("DataType"):
         return False
-    return all(_exclusive(r, q) for i, r in enumerate(x) for q in x[i + 1:] if pos[r] > pos[q])
+    x, y = _norm(_rule_value(a)).lower(), _norm(_rule_value(b)).lower()
+    ops = {a.get("OperatorType"), b.get("OperatorType")}
+    if "$(" in x + y or not ops <= {"equals", "starts with"}:
+        return False
+    if ops == {"equals"}:
+        return x != y
+    if a.get("OperatorType") == "equals":
+        return not x.startswith(y)
+    if b.get("OperatorType") == "equals":
+        return not y.startswith(x)
+    return not x.startswith(y) and not y.startswith(x)
+
+
+def _rules_by_condition(a: dict, b: dict) -> bool:
+    """Whether both applets are Data Routers whose rules the export holds in full (else: compared as paths)."""
+    for x in (a, b):
+        if x.get("type") != export.DATA_ROUTER or x.get("unsupported"):
+            return False
+        rules = (x.get("settings") or {}).get("RoutingRules") or []
+        if not all(isinstance(r, dict) for r in rules) or any(
+                k.startswith("RoutingRules.") and not (k[13:].isdigit() and int(k[13:]) < len(rules))
+                for k in x.get("next") or {}):
+            return False
+    return True
+
+
+def _router_findings(name: str, kind: str | None, a: dict, b: dict, report: dict) -> None:
+    """Compare two Data Routers' rules by their condition, not by their position (user, 2026-12-15): one rule
+    more or fewer is one difference. VCC takes the first rule that matches, so another order is a difference
+    when a call could match two rules that go to different applets, else a note."""
+    diffs, notes = report["differences"], report["notes"]
+    xs, ys = ((x.get("settings") or {}).get("RoutingRules") or [] for x in (a, b))
+    to_a, to_b = ([(x.get("next") or {}).get(f"RoutingRules.{i}", "") for i in range(len(rules))]
+                  for x, rules in ((a, xs), (b, ys)))
+    left, right = list(range(len(xs))), list(range(len(ys)))
+    pairs: list[tuple[int, int]] = []
+
+    def pair(key_a, key_b, unique: bool = False) -> list[tuple[int, int]]:
+        """Pair the rules left with the same key: in order, or only where one on each side has it."""
+        made = []
+        for i in list(left):
+            found = [j for j in right if key_b(j) == key_a(i)]
+            if found and not (unique and (len(found) > 1 or sum(key_a(k) == key_a(i) for k in left) > 1)):
+                made.append((i, found[0]))
+                right.remove(found[0])
+        for i, _ in made:
+            left.remove(i)
+        pairs.extend(made)
+        return made
+
+    def goes(to: str) -> str:
+        return f"'{to}'" if to else "(no applet)"
+
+    # The same condition and applet first, so that a condition written twice pairs with its own.
+    pair(lambda i: (_condition(xs[i]), to_a[i]), lambda j: (_condition(ys[j]), to_b[j]))
+    pair(lambda i: _condition(xs[i]), lambda j: _condition(ys[j]))
+    for i, j in pair(lambda i: plus_as_and(_condition(xs[i])).lower(), lambda j: plus_as_and(_condition(ys[j])).lower()):
+        notes.append(_about(name, kind, f"rule '{_rule_text(xs[i])}' is the same written differently "
+                                        f"(letter case or '+' / 'and'): '{_rule_text(ys[j])}' in the target"))
+    for i, j in sorted(pairs):
+        if to_a[i] != to_b[j]:
+            diffs.append(_about(name, kind, f"rule '{_rule_text(xs[i])}' goes to another applet: "
+                                            f"source {goes(to_a[i])} | target {goes(to_b[j])}"))
+    # The only rule left to an applet on each side: the same rule with another condition.
+    for i, j in pair(lambda i: to_a[i] or None, lambda j: to_b[j] or 0, unique=True):
+        x, y = _rule_text(xs[i]), _rule_text(ys[j])
+        if x == y:  # the same words: another data type, or a hidden value
+            x, y = (f"{t} (data type {r.get('DataType')})" for t, r in ((x, xs[i]), (y, ys[j])))
+        diffs.append(_about(name, kind, f"rule to {goes(to_a[i])} has another condition: source '{x}' | target '{y}'"))
+    for i in left:
+        diffs.append(_about(name, kind, f"rule '{_rule_text(xs[i])}' to {goes(to_a[i])} is only in the source "
+                                        f"(rule {i + 1} of {len(xs)})"))
+    for j in right:
+        diffs.append(_about(name, kind, f"rule '{_rule_text(ys[j])}' to {goes(to_b[j])} is only in the target "
+                                        f"(rule {j + 1} of {len(ys)})"))
+
+    ordered = sorted(pairs)
+    swapped = [(p, q) for n, p in enumerate(ordered) for q in ordered[n + 1:] if p[1] > q[1]]
+    # A call matching both goes to the first one's applet: p in the source, q in the target.
+    matter = [(p, q) for p, q in swapped if to_a[p[0]] != to_b[q[1]]
+              and not (_exclusive(xs[p[0]], xs[q[0]]) or _exclusive(ys[p[1]], ys[q[1]]))]
+    what = "the rules both have" if left or right else "the same rules"
+    if matter:
+        p, q = matter[0]
+        more = f" (and {len(matter) - 1} more pairs)" if len(matter) > 1 else ""
+        diffs.append(_about(name, kind, f"has {what} in another order, which matters for a call that matches two of "
+                                        f"them: '{_rule_text(xs[p[0]])}' is before '{_rule_text(xs[q[0]])}' in the "
+                                        f"source and after it in the target{more}"))
+    elif swapped:
+        notes.append(_about(name, kind, f"has {what} in another order; no call can match two rules that go to "
+                                        "different applets, so it routes the same"))
 
 
 def pair_names(source: list[str], target: list[str]) -> dict[str, str]:
@@ -289,10 +378,9 @@ def compare_docs(source: dict, target: dict) -> dict:
             diffs.append(_about(name, None, f"applet type: source {kind} | target {b.get('kind')}"))
             continue
         an, bn = a.get("next", {}), b.get("next", {})
-        reordered = a.get("type") == b.get("type") == export.DATA_ROUTER and _reordered_rules(a, b)
-        if reordered:
-            report["notes"].append(_about(name, kind, "has the same rules in another order; no call can match two "
-                                                      "rules that go to different applets, so it routes the same"))
+        by_condition = _rules_by_condition(a, b)
+        if by_condition:
+            _router_findings(name, kind, a, b, report)
             an = {k: v for k, v in an.items() if not k.startswith("RoutingRules.")}
             bn = {k: v for k, v in bn.items() if not k.startswith("RoutingRules.")}
         for key in sorted(set(an) | set(bn)):
@@ -329,7 +417,7 @@ def compare_docs(source: dict, target: dict) -> dict:
                 _skill_findings(name, kind, sa, sb, report)
                 sa = {k: v for k, v in sa.items() if k not in SKILL_LISTS}
                 sb = {k: v for k, v in sb.items() if k not in SKILL_LISTS}
-            if reordered:
+            if by_condition:
                 sa = {k: v for k, v in sa.items() if k != "RoutingRules"}
                 sb = {k: v for k, v in sb.items() if k != "RoutingRules"}
             _setting_findings(name, kind, sa, sb, report)
