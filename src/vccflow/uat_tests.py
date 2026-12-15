@@ -840,13 +840,20 @@ class Builder:
                               f"{h.key.replace('AgentForce_', '').replace('Applet', '')}.", "VCC"))
             elif h.type == "LoopCounter":
                 runs = int(s.get("MaximumLoopCount") or 1)
+                # the counter counts its own passes: after the prompt they are retries (prompt played runs + 1
+                # times, do-while), before it they are all the times the prompt is played (while)
+                first = next(k for k, x in enumerate(call.hops) if x.applet == h.applet)
+                body = (a.get("next") or {}).get("NextApplet")
+                retry = any(x.applet == body for x in call.hops[:first])
                 if h.key == export.LC_MAXIMUM:
                     after = (a.get("next") or {}).get(export.LC_MAXIMUM)
-                    steps.append((f"{h.applet}: maximum reached", "", "", f"After {runs} tries the caller is not asked "
+                    word = ("retry" if runs == 1 else "retries") if retry else ("time" if runs == 1 else "times")
+                    steps.append((f"{h.applet}: maximum reached", "", "", f"After {runs} {word} the caller is not asked "
                                   f"again: the call goes on ('{after}').", "VCC"))
                 else:
-                    steps.append((f"{h.applet}: try {h.visit} of {runs}", "", "",
-                                  "The caller is asked again.", "VCC"))
+                    steps.append((f"{h.applet}: {'retry' if retry else 'time'} {h.visit} of {runs}", "", "",
+                                  "The caller is asked again." if retry or h.visit > 1 else "The caller is asked.",
+                                  "VCC"))
             elif h.key == "loop":
                 steps.append(("Repeat", "", "", f"'{h.applet}' is reached again: the call loops.", "VCC"))
         return steps

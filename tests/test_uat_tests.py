@@ -231,3 +231,31 @@ def test_spoken_text_leaves_out_the_barge_in_line():
     sp = uat_tests.spoken(["Announcement in French:\nEnable Barge-In: yes\nAnnouncement Type: Dynamic\n"
                            "Announce From: $(zANN X)\nPlease, enter your Case Number"])
     assert sp.parts == [("French", "Please, enter your Case Number")]
+
+
+def test_loop_counter_counts_its_own_passes_after_or_before_the_prompt():
+    """User, 2026-12-15: max runs = repeats (do-while) or times asked (while), by where the Loop Counter is."""
+    def steps(initial, ask_next, max_runs):
+        collect = {"name": "Collect", "type": "DigitStringCollection", "settings": {"DataSource": "CaseNumber"},
+                   "next": {"NextApplet": "Done", "TimeoutApplet": "Loop"}}
+        data = {"plan": {"initialApplet": initial}, "requires": {}, "applets": [
+            {"name": "Ask", "type": "DataAnnouncer", "settings": {}, "next": {"NextAppletSuccess": ask_next}}, collect,
+            {"name": "Loop", "type": "LoopCounter", "settings": {"MaximumLoopCount": max_runs},
+             "next": {"NextApplet": "Ask", "NextAppletOnMaximumReached": "Done"}},
+            {"name": "Done", "type": "SetDataSource", "settings": {"DataSources": []}, "next": {}}]}
+        plan = u.Plan(data)
+        call = plan.walk({}, {}, {("Collect", v): "TimeoutApplet" for v in range(1, 9)})
+        b = u.Builder.__new__(u.Builder)
+        b.plan, b.applet = plan, plan.applets.get if hasattr(plan, "applets") else plan.applet
+        b.heard, b.spoken_boxes, b.src = (lambda *a: "heard"), (lambda *a: []), plan
+        return [h.applet for h in call.hops].count("Ask"), [
+            (s[0], s[3]) for s in b.ivr_steps(call) if s[0].startswith("Loop")]
+
+    asked, loop = steps("Ask", "Collect", 1)  # do { ask } while (i++ < 1)
+    assert asked == 2
+    assert loop == [("Loop: retry 1 of 1", "The caller is asked again."),
+                    ("Loop: maximum reached", "After 1 retry the caller is not asked again: the call goes on ('Done').")]
+    asked, loop = steps("Loop", "Collect", 2)  # while (i++ < 2) { ask }
+    assert asked == 2
+    assert loop == [("Loop: time 1 of 2", "The caller is asked."), ("Loop: time 2 of 2", "The caller is asked again."),
+                    ("Loop: maximum reached", "After 2 times the caller is not asked again: the call goes on ('Done').")]
