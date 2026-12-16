@@ -2,7 +2,12 @@
 
 Goals and background: [CONTEXT.md](CONTEXT.md). Setup and usage: [README.md](README.md).
 
-## Resume here (2026-12-15; committed and pushed)
+## Resume here (2026-12-16; committed and pushed)
+
+**2026-12-16: data source "OrderNumber" in Viessmann-test (read-only; new scan, 97 plans, 3061 applets):** set only by "Set IVR Selection Dispatching" (= '') in FR Hotline Voice, read by none. Live "Collect Order Number" and "Check Order Number" use `CSOrderNumber`; the FR design (file of 2026-12-15) has `OrderNumber` in all three applets.
+- Decision (user): `CSOrderNumber` everywhere; the user updates the design (reset, collect, check) and the Interaction Plan (the reset's key). Then: compare the FR design with live again.
+- Told the user: FR doesn't write the number to the VoiceCall (DE Service Voice does, `CallerInputCsOrderNumber__c`); the new "CORE Function: Get Order Data" (returns to FR Hotline Voice) isn't called by any plan yet, and its request refers only to the VoiceCall ID and the access token.
+
 
 **2026-12-15:** the user set max runs = 1 in "Loop Case Number" / "Loop Order Number" (the entry is asked twice at most, confirmed by the user on 2026-12-15: max runs counts the passes through the Loop Counter itself, so its place in the flow decides: after the prompt, as here (do-while), the prompt plays max runs + 1 times; before it (while), max runs times) and added the router "Check FlowType for Dispatching Menu" after "Set IVR Selection Dispatching" (FlowType = Transfer -> Set CoreFlag FRRoutingCategory, else the Dispatching menu), in the design and in Viessmann-test. Compared: 83 applets each, the same 25 expected differences (music 18, VA 5, JavaScriptDataConnectorSaveFixes 2).
 - FR UAT sheet made again from the testers' upload (`... backup 2026-12-14.xlsx`) so that the notes say what changed since they last tested: 45 "Retest planned", 54 wording only, 5 unchanged, 14 new; against the version of 12-14 only TransferTo_Dispatching TC 1-3 and Collect Case/Order Number TC 2-3 changed (notes dated 2026-12-15). The version of 12-14: `... backup 2026-12-15.xlsx`; change list `FR UAT TestSheet changes 2026-12-15.txt`.
