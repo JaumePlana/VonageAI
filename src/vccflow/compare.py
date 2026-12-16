@@ -214,12 +214,23 @@ def _rule_text(rule: dict) -> str:
     value = _rule_value(rule)
     shown = "" if _is_empty(value) else "(value hidden: may hold credentials)" if SENSITIVE.search(str(value)) \
         else _show(_norm(value))
+    if not rule.get("LeftHandDataSource") and shown:  # a design's connector text, kept whole: "Team = AT"
+        return shown
     return f"{rule.get('LeftHandDataSource') or '(no data source)'} {rule.get('OperatorType') or 'equals'} {shown}".strip()
+
+
+def _split_text(rule: dict) -> dict:
+    """A design's rule kept as its connector's text ("RoutingCountry = FR") as data source, operator and value."""
+    m = re.fullmatch(r"([^=|\n]+?)\s*=\s*([^=|\n]+)", _norm(_rule_value(rule) or ""))
+    if rule.get("LeftHandDataSource") or not m:
+        return rule
+    return {**rule, "LeftHandDataSource": m[1], "OperatorType": "equals", "RightHandFixedValue": m[2]}
 
 
 def _exclusive(a: dict, b: dict) -> bool:
     """Whether no call can match both rules: the same data source equal to two texts, or starting with two that
     do not start with each other. Letter case and data sources in the values leave it open."""
+    a, b = _split_text(a), _split_text(b)
     source = str(a.get("LeftHandDataSource") or "").lower()
     if not source or source != str(b.get("LeftHandDataSource") or "").lower():
         return False

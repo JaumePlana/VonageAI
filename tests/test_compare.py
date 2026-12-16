@@ -312,3 +312,15 @@ def test_a_router_condition_in_another_letter_case_is_a_note():
     report = _compare_routers(([("Team", "equals", "FR Service")], ["A"]), ([("Team", "equals", "fr service")], ["A"]))
     assert not [d for d in report["differences"] if d.applet == "R"]
     assert any("is the same written differently" in n for n in report["notes"])
+
+
+def test_router_rules_a_design_keeps_as_text():
+    """Connector text kept whole ("RoutingCountry = FR", no data source): countries never both match."""
+    report = _compare_routers(([("", "equals", "RoutingCountry = FR"), ("", "equals", "RoutingCountry = UK")], ["F", "U"]),
+                              ([("", "equals", "RoutingCountry = UK"), ("", "equals", "RoutingCountry = FR")], ["U", "F"]))
+    assert not [d for d in report["differences"] if d.applet == "R"]
+    report = _compare_routers(([("", "equals", "Team = A"), ("", "equals", "Group = B")], ["F", "U"]),
+                              ([("", "equals", "Group = B"), ("", "equals", "Team = A")], ["U", "F"]))
+    assert [d for d in report["differences"] if d.applet == "R"] == [
+        "'R' has the same rules in another order, which matters for a call that matches two of them: "
+        "'Team = A' is before 'Group = B' in the source and after it in the target"]

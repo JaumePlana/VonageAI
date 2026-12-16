@@ -51,6 +51,8 @@ def same_name(a: str, b: str, cut: bool = True) -> bool:
 
 def why_same(a: str, b: str) -> str:
     """How two names that same_name() pairs differ, for a note."""
+    if re.sub(r"\s+", " ", str(a)).strip() == re.sub(r"\s+", " ", str(b)).strip():
+        return "only the spaces differ"
     if plus_as_and(a) == plus_as_and(b):
         return "'+' is 'and'"
     return f"one is the other cut to {NAME_MAX} characters"

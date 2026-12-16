@@ -79,3 +79,9 @@ def test_a_route_takes_the_target_names_written_differently():
     assert unsaved == {}
     assert route["settings"]["TargetPlan"] == "CORE A + B" and route["settings"]["TargetApplet"] == HARD
     assert len(notes) == 2
+
+
+def test_why_same_names_the_spaces():
+    from vccflow.names import why_same
+    assert why_same("Route to X  Y", "Route to X Y") == "only the spaces differ"
+    assert why_same("A + B", "A and B") == "'+' is 'and'"
