@@ -35,6 +35,12 @@ settings files (TOML):
     tests = "Service_Menu"
     applet = "VA SerialNumber FR"      # optional: replaces the question found about this applet
 
+    [[lookup]]                         # a CORE plan that looks up what the caller entered and fills the Voice Call
+    applet = "CORE Function Get Order Data"
+    input = "CSOrderNumber"            # the Collect Input's data source it looks up
+    thing = "order"
+    fields = ["Work Order ID", "Equipment ID", "Product ID"]   # shown to the agent in the Voice Call
+
 Several settings files may be given: later ones add to (lists) or replace (values) earlier ones.
 
 Every test case keeps the path its call takes; the sheet "Design Coverage" lists every connection of the plan
@@ -630,6 +636,7 @@ class Builder:
         country = props.get("RoutingCountry", "")
         self.language = self.cfg.get("language") or COUNTRY_LANGUAGE.get(country.upper(), "the plan's language")
         self.announcements = {a["applet"]: a for a in self.cfg.get("announcement") or []}
+        self.lookups = {a["applet"]: a for a in self.cfg.get("lookup") or []}
         numbers = [dict(n, address=n["address"] if n["address"].startswith("+") else f"+{n['address']}")
                    for n in src.design.numbers]
         src.design.numbers = numbers
@@ -817,14 +824,21 @@ class Builder:
                 steps += self.va_steps(call, h, how.get(h.applet, "none"))
             elif h.type == "DigitStringCollection":
                 variant = "noinput" if h.key == "TimeoutApplet" else how.get(h.applet, "entered")
+                lookup = self.lookup_of(s.get("DataSource"))
                 prompt = s.get("InitialTextToSpeak") or ""
                 text = self.heard(h.applet, h.state) if h.applet in self.src.applets else f'"{prompt}"'
                 before = call.hops[i - 1] if i else None
                 if not prompt and not self.spoken_boxes(h.applet) and before is not None and before.type == "DataAnnouncer":
                     text = (f"No prompt of its own: '{before.applet}' has just asked for it. The caller types the digits "
                             "and ends with #.")
+                data = f"A value for {s.get('DataSource')}"
+                if lookup:
+                    thing = lookup.get("thing") or "record"
+                    data = (f"{'An' if thing[:1] in 'aeiou' else 'A'} {thing} number that no {thing} in Salesforce has "
+                            "(e.g. 1234567890)"
+                            if how.get("_lookup") == "unknown" else f"The number of {'an' if thing[:1] in 'aeiou' else 'a'} {thing} in Salesforce")
                 steps.append((f"{h.applet}: " + ("do not enter anything" if variant == "noinput" else "enter a value"),
-                              "", "" if variant == "noinput" else f"A value for {s.get('DataSource')}",
+                              "", "" if variant == "noinput" else data,
                               text + ("\nAfter the prompts without input the call continues." if variant == "noinput"
                                       else ""), "VCC"))
             elif h.type == "Shim":
@@ -858,6 +872,10 @@ class Builder:
                 steps.append(("Repeat", "", "", f"'{h.applet}' is reached again: the call loops.", "VCC"))
         return steps
 
+    def lookup_of(self, source: str | None) -> dict | None:
+        """The lookup (settings) of what a Collect Input collects into this data source."""
+        return next((x for x in getattr(self, "lookups", {}).values() if source and x.get("input") == source), None)
+
     def shim_steps(self, h: Hop, last: bool, how: dict | None = None) -> list[Step]:
         a = self.applet(h.applet)
         target = (a.get("settings") or {}).get("TargetPlan")
@@ -875,6 +893,19 @@ class Builder:
                             + (f"\n{cfg['note']}" if cfg.get("note") else ""), "VCC"))
             elif not ok and cfg.get("otherwise"):
                 out.append((h.applet.replace("CORE Function ", "CORE Function: "), "", "", cfg["otherwise"], "VCC"))
+        lookup = self.lookups.get(h.applet)
+        if lookup and not last:
+            thing = lookup.get("thing") or "record"
+            back = (a.get("next") or {}).get("FailureApplet")
+            fields = ", ".join(lookup.get("fields") or [])
+            result = {"unknown": f"No {thing} has the number entered: nothing is filled in.",
+                      "fail": f"The {thing} cannot be read (technical error): nothing is filled in; the caller hears no error."
+                      }.get((how or {}).get("_lookup"), f"The {thing} is found; its {fields or 'data'} are written to the "
+                                                         "Voice Call.")
+            out.append((h.applet.replace("CORE Function ", "CORE Function: "), "", "",
+                        f"The {thing} of the number entered is looked up in Salesforce (Interaction Plan '{target}'). "
+                        + result + (f" The call comes back and goes on with '{back}'." if back else ""), "VCC"))
+            return out
         if last and target and core_kind(a) == "callback":
             return out + self.callback_steps(h, (how or {}).get("_callback") == "fail")
         if last:
@@ -1042,6 +1073,7 @@ class Builder:
             a["type"] == "VirtualAssistant" for a in self.plan.applets.values()) else set()
         va_ok = va is not None and va.key == "NextApplet"
         written = set()
+        looked, asked = set(), []
         for h in call.hops:
             a = self.applet(h.applet)
             s = a.get("settings") or {}
@@ -1059,6 +1091,17 @@ class Builder:
                             if va else f"the value of {p.get('Value')}"
                     written.add(_field_label(f))
                     lines.append(f"- {_field_label(f)} = {value}")
+            if h.type == "Shim" and h.applet in self.lookups:
+                lk = self.lookups[h.applet]
+                thing = lk.get("thing") or "record"
+                looked.add(h.applet)
+                for f in lk.get("fields") or []:
+                    lines.append({"unknown": f"- {f} = empty (no {thing} has the number entered)",
+                                  "fail": f"- {f} = empty (the {thing} could not be read)"}.get(
+                        how.get("_lookup"), f"- {f} = the {thing}'s {f}"))
+                continue
+            if h.type == "DigitStringCollection" and self.lookup_of(s.get("DataSource")):
+                asked.append(self.lookup_of(s.get("DataSource")))
             if h.type == "Shim":
                 kind = core_kind(a)
                 seen.add(kind)
@@ -1075,12 +1118,18 @@ class Builder:
                         va_how if va_ok else None, "- Equipment = empty (no serial number given)"))
                 elif kind == "priority":
                     lines.append("- Voice Call Priority set (CORE Function: Set Priority Voice)")
+        for lk in {id(x): x for x in asked}.values():
+            if lk["applet"] not in looked:
+                thing = lk.get("thing") or "record"
+                lines += [f"- {f} = empty (no {thing} looked up)" for f in lk.get("fields") or []]
         if "case" in kinds and "case" not in seen:
             lines.append("- No Case linked (the existing Case is not searched for this call)")
         why = " (the Virtual Assistant failed)" if va and not va_ok else "" if va else " (no serial number asked)"
         for label in sorted(va_fields - written):
             lines.append(f"- {label} = empty{why}")
-        if "equipment" in kinds and "equipment" not in seen:
+        # the order's Equipment ID fills the same Voice Call field as the serial number's Equipment
+        by_lookup = any(x.startswith("- Equipment") for x in lines)
+        if "equipment" in kinds and "equipment" not in seen and not by_lookup:
             lines.append(f"- Equipment = empty{why or ' (no serial number given)'}")
         return lines
 
@@ -1387,6 +1436,16 @@ class Builder:
             if base is None:
                 continue
             self.tc(name, f"{name}: the caller enters a value", self.full(base, {name: "entered"}), [base])
+            lookup = self.lookup_of((a.get("settings") or {}).get("DataSource"))
+            if lookup and lookup["applet"] in {h.applet for h in base.hops}:
+                thing = lookup.get("thing") or "record"
+                self.tc(name, f"{name}: the caller enters a number that no {thing} has",
+                        self.full(base, {name: "entered", "_lookup": "unknown"}), [base])
+                self.tc(name, f"{name}: the {thing} cannot be read (technical)",
+                        self.full(base, {name: "entered", "_lookup": "fail"}, pre=[(
+                            f"Only if '{lookup['applet']}' cannot read the {thing} (technical error, e.g. Salesforce "
+                            "not reachable)", "", "", "", "VCC Admin")]), [base], "Low",
+                        "Difficult to provoke: needs Salesforce to be unreachable.")
             if "TimeoutApplet" not in a["next"]:
                 continue
             first = base.hop(name).visit

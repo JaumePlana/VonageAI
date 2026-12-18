@@ -2,7 +2,13 @@
 
 Goals and background: [CONTEXT.md](CONTEXT.md). Setup and usage: [README.md](README.md).
 
-## Resume here (2026-12-18; committed and pushed)
+## Resume here (2026-12-18/19; committed and pushed)
+
+**2026-12-18: FR UAT sheet updated for the Case/Order number storage and the order lookup** (user): `exports/Tests-Viessmann/Vonage_SCV FR UAT TestSheet.xlsx`, from `..._20261215.xlsx` (the user's copy; identical in values to the merged sheet of 12-15; `..._Old.xlsx` = `... testers 2026-12-15.xlsx`); backup `... backup 2026-12-18.xlsx`, change list `FR UAT TestSheet changes 2026-12-18.txt`. Generated from live FR Hotline Voice (export with the custom day "temp" removed, `--export`), merged by a scratch merge script (as 12-14, workbooks loaded with `rich_text=True`).
+- Expected (user): a Case/Asana number entered is shown to the agent (Caller Input Asana Number; no lookup); an Order Number entered is shown (Caller Input Cs Order Number) plus the order's Work Order ID, Equipment ID, Product ID (CORE Function: Get Order Data writes VoiceCall WorkOrder__c, Equipment__c, Product__c).
+- Result: same 25, wording only 83 (status kept, yellow: French texts changed in the design: Emergency/Team Emergency, Holidays, Menu IVR for SpareParts, VA SerialNumber FR prompt, Announcer Enter Case Number), changed 10 (notes in K; all were Retest planned or untested: 60 Passed untouched), new 4 (Collect Order Number: number no order has, order cannot be read (technical); Technical_Failures: Update VC with Asana / Order Number fails), testers' own Priority TC 2 kept.
+- Told the user: Announcer Enter Order Number has only the English placeholder; Announcer Enter Case Number reads the English placeholder followed by the French text.
+- `uat_tests`: settings `[[lookup]]` (applet, input data source, thing, fields): a step for the CORE lookup, the fields found / empty (no such number, technical, not looked up), two extra Collect Input TCs; the order's Equipment ID replaces the empty serial-number Equipment line (same VC field). Set in `FR Hotline Voice.uat.toml`. 507 tests pass.
 
 **2026-12-18: FR design vs live FR Hotline Voice (Viessmann-test, read-only)**, design file saved 2026-12-18 13:20: 88 applets each (83 on 12-15), 27 differences, all expected (ACD music 18, VA placeholders 5, JavaScriptDataConnectorSaveFixes 4: the two new connectors "Update VC with Asana Number" and "Update VC with Order Number" added 2); notes as before (router rule order 3, letter case, '+' = 'and', 50-character names). Nothing new.
 - The 2026-12-16 OrderNumber findings are all resolved, in the design and live: `CSOrderNumber` in the reset ("Set IVR Selection Dispatching"), Collect and Check; no applet uses `OrderNumber` any more.

@@ -259,3 +259,46 @@ def test_loop_counter_counts_its_own_passes_after_or_before_the_prompt():
     assert asked == 2
     assert loop == [("Loop: time 1 of 2", "The caller is asked."), ("Loop: time 2 of 2", "The caller is asked again."),
                     ("Loop: maximum reached", "After 2 times the caller is not asked again: the call goes on ('Done').")]
+
+
+# --- user, 2026-12-18: an order number entered is looked up by a CORE plan; the agent sees the order's data ---
+
+def test_a_looked_up_number_shows_the_found_fields_or_empty_ones():
+    def sds(name, nxt, **kv):
+        return {"name": name, "type": "SetDataSource", "next": {"NextApplet": nxt},
+                "settings": {"DataSources": [{"Key": k, "Value": v} for k, v in kv.items()]}}
+    vc = {"MatchObjectName": "VoiceCall", "Action": "UpdateSalesforceObject", "CrmCreationViewModel": {
+        "CrmObjectParameters": [{"CrmField": "VoiceCall|Id", "Value": "$(VoiceCall|Id)"},
+                                {"CrmField": "VoiceCall|CallerInputCsOrderNumber__c", "Value": "CSOrderNumber"}]}}
+    plan = {"format": "vccflow.plan/1", "plan": {"name": "P", "initialApplet": "Ask"}, "requires": {"schedules": []},
+            "applets": [
+                applet("Ask", "DataAnnouncer", {"NextAppletSuccess": "Collect"}),
+                applet("Collect", "DigitStringCollection", {"NextApplet": "Update VC", "TimeoutApplet": "Set Q"},
+                       DataSource="CSOrderNumber", InitialTextToSpeak="Enter the order number"),
+                applet("Update VC", "DataRetriever", {"NextApplet": "CORE Function Get Order Data",
+                                                      "NextAppletInterfaceFailure": "Set Q"}, **vc),
+                applet("CORE Function Get Order Data", "Shim", {"FailureApplet": "Set Q"},
+                       TargetPlan="CORE Function: Get Order Data", TargetApplet="Start"),
+                sds("Set Q", "Skill", S="Skill One"),
+                applet("Skill", "SkillTagger", {"NextApplet": "Q"}, DynamicSkills=[{"Name": "S"}]),
+                applet("Q", "ACD", {}, Groups=[{"Name": "G", "DisplayId": "1"}])]}
+    design = Design("Page", "P", {}, plan, numbers=[{"address": "33100", "label": "One", "account": "test", "properties": {}}])
+    cfg = {"lookup": [{"applet": "CORE Function Get Order Data", "input": "CSOrderNumber", "thing": "order",
+                       "fields": ["Work Order ID", "Product ID"]}]}
+    b = u.Builder(u.Source(Path("d.vsdx"), "Page", design, {}, [], plan, None, cfg, [], []))
+    b.build()
+    tcs = {t.title: t for t in b.cases if t.sheet == "Collect"}
+    assert list(tcs) == ["Collect: the caller enters a value", "Collect: the caller enters a number that no order has",
+                         "Collect: the order cannot be read (technical)", "Collect: the caller enters nothing"]
+
+    def vc(title):
+        return next(s[3] for s in tcs[title].steps if s[0] == "Voice Call record shows the info from the IVR")
+    found = vc("Collect: the caller enters a value")
+    assert "- Caller Input Cs Order Number = the digits entered" in found
+    assert "- Work Order ID = the order's Work Order ID" in found and "- Product ID = the order's Product ID" in found
+    assert any(s[2] == "The number of an order in Salesforce" for s in tcs["Collect: the caller enters a value"].steps)
+    assert "- Work Order ID = empty (no order has the number entered)" in vc("Collect: the caller enters a number that no order has")
+    assert "- Product ID = empty (the order could not be read)" in vc("Collect: the order cannot be read (technical)")
+    assert "- Work Order ID = empty (no order looked up)" in vc("Collect: the caller enters nothing")
+    step = next(s for s in tcs["Collect: the caller enters a value"].steps if s[0] == "CORE Function: Get Order Data")
+    assert "looked up in Salesforce" in step[3] and "goes on with 'Set Q'" in step[3]
