@@ -2,7 +2,12 @@
 
 Goals and background: [CONTEXT.md](CONTEXT.md). Setup and usage: [README.md](README.md).
 
-## Resume here (2026-12-16; committed and pushed)
+## Resume here (2026-12-18; committed and pushed)
+
+**2026-12-18: FR design vs live FR Hotline Voice (Viessmann-test, read-only)**, design file saved 2026-12-18 13:20: 88 applets each (83 on 12-15), 27 differences, all expected (ACD music 18, VA placeholders 5, JavaScriptDataConnectorSaveFixes 4: the two new connectors "Update VC with Asana Number" and "Update VC with Order Number" added 2); notes as before (router rule order 3, letter case, '+' = 'and', 50-character names). Nothing new.
+- The 2026-12-16 OrderNumber findings are all resolved, in the design and live: `CSOrderNumber` in the reset ("Set IVR Selection Dispatching"), Collect and Check; no applet uses `OrderNumber` any more.
+- New: Check Order Number (valid) -> "Update VC with Order Number" (writes `CSOrderNumber` to `VoiceCall|CallerInputCsOrderNumber__c`) -> "CORE Function Get Order Data" (token, Get Order Data, Update VC with Order Data) -> back to FR Hotline Voice at "Set CoreFlag FRRoutingCategory". Every failure (FR connector, or inside the CORE plan) also ends at "Set CoreFlag FRRoutingCategory".
+- Case number: "Update VC with Asana Number" -> "Set CoreFlag FRRoutingCategory", no lookup: intended (user, 2026-12-18). Don't report it.
 
 **2026-12-16: data source "OrderNumber" in Viessmann-test (read-only; new scan, 97 plans, 3061 applets):** set only by "Set IVR Selection Dispatching" (= '') in FR Hotline Voice, read by none. Live "Collect Order Number" and "Check Order Number" use `CSOrderNumber`; the FR design (file of 2026-12-15) has `OrderNumber` in all three applets.
 - Decision (user): `CSOrderNumber` everywhere; the user updates the design (reset, collect, check) and the Interaction Plan (the reset's key). Then: compare the FR design with live again.
