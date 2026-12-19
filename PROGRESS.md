@@ -2,7 +2,10 @@
 
 Goals and background: [CONTEXT.md](CONTEXT.md). Setup and usage: [README.md](README.md).
 
-## Resume here (2026-12-18/19; committed and pushed)
+## Resume here (2026-12-19; committed and pushed; resume next week)
+
+**2026-12-19: new project skill `uat-sheet-update`** (`.claude/skills/uat-sheet-update/`, user): a test sheet after a design change, keeping the testers' work. Scripts: `export_for_uat.py` (export, `--drop-custom-day temp`), `merge_sheet.py` (the update: same / wording (yellow, status kept) / changed (Retest planned if it had a status, note in K built from steps, Voice Call lines and test data; `--note`, `--rename`, `--force-changed`, `--keep-data`) / new (no status); testers' own TCs kept; progress rows for new sheets; rich text kept), `merge_testers.py` (three-way: base, testers' copy, current; TCs matched by title; conflicts listed), `compare_sheets.py` (content diff + status counts). Checked: merge_testers on the 12-15 files = the merged sheet of 12-15 (identical content); merge_sheet on the 12-18 inputs = the 12-18 result except the 10 notes' wording.
+- Next: FR testers go on in `exports/Tests-Viessmann/Vonage_SCV FR UAT TestSheet.xlsx` (updated 2026-12-18); open: French text for Announcer Enter Order Number, English placeholder before the French in Announcer Enter Case Number, the definitive Dispatching recordings.
 
 **2026-12-18: FR UAT sheet updated for the Case/Order number storage and the order lookup** (user): `exports/Tests-Viessmann/Vonage_SCV FR UAT TestSheet.xlsx`, from `..._20261215.xlsx` (the user's copy; identical in values to the merged sheet of 12-15; `..._Old.xlsx` = `... testers 2026-12-15.xlsx`); backup `... backup 2026-12-18.xlsx`, change list `FR UAT TestSheet changes 2026-12-18.txt`. Generated from live FR Hotline Voice (export with the custom day "temp" removed, `--export`), merged by a scratch merge script (as 12-14, workbooks loaded with `rich_text=True`).
 - Expected (user): a Case/Asana number entered is shown to the agent (Caller Input Asana Number; no lookup); an Order Number entered is shown (Caller Input Cs Order Number) plus the order's Work Order ID, Equipment ID, Product ID (CORE Function: Get Order Data writes VoiceCall WorkOrder__c, Equipment__c, Product__c).
