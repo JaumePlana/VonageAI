@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import Any
 
 from PySide6.QtCore import QAbstractItemModel, QModelIndex, QPoint, QRect, Qt, QTimer
-from PySide6.QtGui import QMouseEvent, QPainter, QPaintEvent, QPalette
+from PySide6.QtGui import QFocusEvent, QMouseEvent, QPainter, QPaintEvent, QPalette
 from PySide6.QtWidgets import (QAbstractItemView, QStyle, QStyledItemDelegate, QStyleOption, QStyleOptionViewItem,
                                QTreeView, QWidget)
 
@@ -263,6 +263,7 @@ class PanelTree(QTreeView):
         # One panel with a horizontal scroll bar would be shorter than the other; long names end in "…".
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setAlternatingRowColors(True)
+        self.used = lambda: None  # called when this panel gets the keyboard
         self.other: PanelTree | None = None  # the other panel's tree, which shares the selection
         # A row's arrow is outside of the area Qt repaints for a change of the row.
         model.dataChanged.connect(lambda *_: self.viewport().update())
@@ -291,6 +292,10 @@ class PanelTree(QTreeView):
             super().mousePressEvent(event)
         finally:
             self.other.setAutoScroll(True)
+
+    def focusInEvent(self, event: QFocusEvent) -> None:
+        super().focusInEvent(event)
+        self.used()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if not event.buttons():  # moving with the button down would select row after row
@@ -337,6 +342,7 @@ class PanelTree(QTreeView):
 
     def scrollTo(self, index: QModelIndex, hint: Any = QAbstractItemView.ScrollHint.EnsureVisible) -> None:
         """Not under the pinned parents, where the row would be hidden."""
+        index = index.siblingAtColumn(self.side)  # the other panel's column is hidden here: it has no place
         super().scrollTo(index, hint)
         for _ in range(4):  # another scroll position may pin other parents
             hidden = len(self.parents_above()) * self.row_height() - self.visualRect(index).top()

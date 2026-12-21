@@ -241,6 +241,59 @@ def test_a_click_marks_the_row_that_is_selected(app, window, monkeypatch):
     assert clicks > 40
 
 
+def test_the_keyboard_and_the_title_keep_the_selected_row_in_view(app, window, monkeypatch):
+    many = {f"A{i:03}": "1" for i in range(60)}
+    monkeypatch.setattr(FakeAccount, "PLANS", {"acme-test": {"FR": many}, "acme-prod": {"FR": many}})
+    connect(app, window)
+    plans = window.ws.container("plans")
+    open_(app, window, plans)
+    fr = plans.children[0]
+    open_(app, window, fr)
+    left, right = (p.tree for p in window.panels)
+
+    def in_view(tree):
+        r = tree.visualRect(window.model.index_of(window.current(), tree.side))
+        top = tree.pinned.height() if tree.pinned.isVisible() else 0
+        return r.height() and top <= r.top() and r.bottom() <= tree.viewport().height()
+
+    for tree in (left, right):
+        left.setCurrentIndex(window.model.index_of(fr.children[0]))
+        tree.setFocus()
+        for key, last in ((Qt.Key.Key_Down, 55), (Qt.Key.Key_Up, 3)):
+            for _ in range(abs(last - window.current().position)):
+                QTest.keyClick(tree, key)
+                app.processEvents()
+                assert in_view(left) and in_view(right)
+            assert window.current() is fr.children[last]
+
+    left.verticalScrollBar().setValue(left.verticalScrollBar().maximum())
+    app.processEvents()
+    assert not in_view(left)
+    QTest.mouseClick(window.details.title, Qt.MouseButton.LeftButton, pos=QPoint(20, 8))
+    app.processEvents()
+    assert window.current() is fr.children[3] and in_view(left) and in_view(right)
+    left.collapse(window.model.index_of(plans))  # and if it is in something closed meanwhile
+    chosen = window.current()
+    window.go_to_selected()
+    app.processEvents()
+    assert window.current() is chosen and in_view(left) and fr.expanded
+
+
+def test_an_account_open_in_one_panel_is_not_offered_in_the_other(app, window):
+    def offered(side):
+        choice = window.panels[side].choice
+        return [choice.itemData(i) for i in range(choice.count()) if isinstance(choice.itemData(i), str)]
+
+    assert offered(0) == offered(1) == ["acme-prod", "acme-test"]
+    connect(app, window, 0)
+    assert (offered(0), offered(1)) == (["acme-prod", "acme-test"], ["acme-prod"])
+    connect(app, window, 1)
+    assert (offered(0), offered(1)) == (["acme-test"], ["acme-prod"])
+    assert [p.choice.currentText() for p in window.panels] == ["acme-test", "acme-prod"]
+    window.disconnect_side(0)
+    assert (offered(0), offered(1)) == (["acme-test"], ["acme-prod", "acme-test"])
+
+
 def test_a_panel_without_account_is_blank_and_gets_its_arrows_with_it(app, window, monkeypatch):
     tree = window.panels[1].tree
     app.processEvents()
@@ -296,12 +349,14 @@ def test_a_new_connection(app, window, monkeypatch):
     window.choose(1)
     idle(app, window)
     assert window.ws.sides[1].account == choice.currentText() == "NewCo test"
-    assert "Writes" in window.panels[1].lock.text() and window.panels[0].choice.findText("NewCo test") > 0
+    assert "Writes" in window.panels[1].lock.text() and "NewCo test" in window.panels[0].accounts
     # Giving up leaves the panel as it was.
     monkeypatch.setattr(NewConnection, "exec", lambda self: 0)
     choice.setCurrentIndex(choice.count() - 1)
     window.choose(1)
     assert choice.currentText() == "NewCo test" and window.workers[1]
+    window.disconnect_side(1)
+    assert window.panels[0].choice.findText("NewCo test") > 0  # free again for the other panel
 
 
 def test_compare_everything_and_read_again(app, window):

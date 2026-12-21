@@ -7,8 +7,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from dotenv import find_dotenv
-from PySide6.QtCore import QEvent, QSettings, Qt
-from PySide6.QtGui import QAction, QActionGroup, QBrush, QKeySequence
+from PySide6.QtCore import QEvent, QSettings, Qt, Signal
+from PySide6.QtGui import QAction, QActionGroup, QBrush, QKeySequence, QMouseEvent
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QHBoxLayout, QHeaderView, QLabel, QMainWindow,
                                QMessageBox, QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTextBrowser,
                                QVBoxLayout, QWidget)
@@ -31,6 +31,7 @@ class Panel(QWidget):
 
     def __init__(self, model: PairModel, side: int, accounts: dict[str, dict]):
         super().__init__()
+        self.elsewhere: str | None = None  # the other panel's account, not offered here
         self.choice = QComboBox()
         self.fill(accounts)
         self.choice.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
@@ -56,10 +57,16 @@ class Panel(QWidget):
         self.choice.clear()
         self.choice.addItem(texts.CHOOSE, None)
         for name in sorted(accounts, key=str.lower):
-            self.choice.addItem(name, name)
+            if name != self.elsewhere:
+                self.choice.addItem(name, name)
         self.choice.insertSeparator(self.choice.count())
         self.choice.addItem(texts.ADD, ADD)
         self.choice.setCurrentIndex(self._place(chosen))
+
+    def leave_out(self, name: str | None) -> None:
+        """Do not offer the account the other panel has (user, 2026-12-21)."""
+        self.elsewhere = name
+        self.fill(self.accounts)
 
     def _place(self, name: str | None) -> int:
         return next((i for i in range(1, self.choice.count()) if name and self.choice.itemData(i) == name), 0)
@@ -76,14 +83,27 @@ class Panel(QWidget):
         self.lock.setToolTip(texts.UNLOCKED_TIP if writes else texts.LOCKED_TIP)
 
 
+class Title(QLabel):
+    """The selected item's name: a click goes back to it in the tree. Its text can still be selected and copied."""
+
+    clicked = Signal()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        super().mouseReleaseEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton and not self.hasSelectedText():
+            self.clicked.emit()
+
+
 class Details(QWidget):
     """The selected item: what differs, and its settings in both accounts."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.title = QLabel(texts.DETAILS_EMPTY)
+        self.title = Title(texts.DETAILS_EMPTY)
+        self.title.setToolTip(texts.TITLE_TIP)
         self.title.setWordWrap(True)
         self.title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.title.setCursor(Qt.CursorShape.PointingHandCursor)
         self.findings = QTextBrowser()
         self.table = QTableWidget(0, 3)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -132,6 +152,7 @@ class MainWindow(QMainWindow):
         self.workers: list[Worker | None] = [None, None]
         self.unsaved: set[tuple[int, str]] = set()  # (side, plan) with settings read since they were last saved
         self.everything = False  # "Compare everything" is under way
+        self.last_side = 0  # the panel used last
         accounts = load_accounts_file(config)
         self.panels = [Panel(self.model, i, accounts) for i in (0, 1)]
         self.details = Details()
@@ -197,6 +218,7 @@ class MainWindow(QMainWindow):
         a, b = (p.tree for p in self.panels)
         b.setSelectionModel(a.selectionModel())
         a.other, b.other = b, a
+        a.used, b.used = (lambda s=s: setattr(self, "last_side", s) for s in (0, 1))
         a.selectionModel().currentRowChanged.connect(lambda *_: self.selected())
         for tree in (a, b):  # a pinned parent is drawn apart from the rows
             a.selectionModel().selectionChanged.connect(lambda *_, t=tree: t.pinned.update())
@@ -205,6 +227,7 @@ class MainWindow(QMainWindow):
             this.expanded.connect(lambda i, o=other: self._opened(i, o, True))
             this.collapsed.connect(lambda i, o=other: self._opened(i, o, False))
             this.verticalScrollBar().valueChanged.connect(other.verticalScrollBar().setValue)
+        self.details.title.clicked.connect(self.go_to_selected)
         for side, p in enumerate(self.panels):
             p.choice.activated.connect(lambda _i, s=side: self.choose(s))
             p.button.clicked.connect(lambda _checked=False, s=side: self.press(s))
@@ -227,15 +250,19 @@ class MainWindow(QMainWindow):
 
     # --- accounts ---
 
+    def _show_account(self, side: int, name: str | None, connected: bool) -> None:
+        self.panels[side].show_account(name, connected)
+        self.panels[1 - side].leave_out(name)
+
     def choose(self, side: int) -> None:
         name = self.panels[side].choice.currentData()
         if name is ADD:
             now = self.workers[side].name if self.workers[side] else self.ws.sides[side].account
-            self.panels[side].show_account(now, bool(self.workers[side]))
+            self._show_account(side, now, bool(self.workers[side]))
             name = self.new_connection()
             if name is None:
                 return
-            self.panels[side].show_account(name, False)
+            self._show_account(side, name, False)
         if name == self.ws.sides[side].account and self.workers[side]:
             return
         self.disconnect_side(side)
@@ -265,7 +292,7 @@ class MainWindow(QMainWindow):
         worker = self.workers[side] = self.make_worker(name, self.config)
         worker.done.connect(lambda job, result: self._done(side, worker, job, result))
         worker.failed.connect(lambda job, error: self._failed(side, worker, job, error))
-        self.panels[side].show_account(name, True)
+        self._show_account(side, name, True)
         self.panels[side].status.setText(texts.WAITING_LOGIN if login else texts.CONNECTING)
         worker.request(Job("login") if login else Job("connect"))
 
@@ -281,7 +308,7 @@ class MainWindow(QMainWindow):
         self._drop_worker(side)
         self.everything = False
         self.ws.sides[side] = Side()
-        self.panels[side].show_account(None, False)
+        self._show_account(side, None, False)
         self.panels[side].status.clear()
         for c in self.ws.root.children:
             self.rebuild(c.container)
@@ -396,7 +423,7 @@ class MainWindow(QMainWindow):
     def _offline(self, side: int, name: str) -> None:
         """No connection, but the panel keeps what it shows."""
         self._drop_worker(side)
-        self.panels[side].show_account(name, False)
+        self._show_account(side, name, False)
         self.panels[side].status.clear()
         self.model.all_changed()
         self._progress()
@@ -482,6 +509,26 @@ class MainWindow(QMainWindow):
         return self.model.row_at(index) if index.isValid() else None
 
     # --- the selected item ---
+
+    def go_to_selected(self) -> None:
+        """Bring the selected item into view again, opening what it is in, with the keyboard on it."""
+        row = self.current()
+        if row is None:
+            return
+        # The panel that has the item; the one last used if both do.
+        side = next((i for i in (self.last_side, 0, 1) if self.model.there(row, i)), None)
+        if side is None:
+            return
+        tree, index = self.panels[side].tree, self.model.index_of(row, side)
+        tree.setFocus()
+        above = row.parent
+        while above is not None and above is not self.ws.root:
+            tree.expand(self.model.index_of(above))
+            above = above.parent
+        self.panels[0].tree.setCurrentIndex(self.model.index_of(row))
+        area = tree.visualRect(index)
+        if area.top() < tree.pinned.height() * tree.pinned.isVisible() or area.bottom() > tree.viewport().height():
+            tree.scrollTo(index, QAbstractItemView.ScrollHint.PositionAtCenter)
 
     def selected(self, read: bool = True) -> None:
         row = self.current()

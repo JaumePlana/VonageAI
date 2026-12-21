@@ -29,7 +29,7 @@ pip install -e ".[ui]"    # once: adds PySide6 (Qt), needed only by the app
 vccflow ui
 ```
 
-Two accounts side by side, read-only on VCC: destinations, mappings, Interaction Plans with their applets, skills, groups, data sources, callback numbers, schedules, audio library and custom configurations. Choose an account in each panel, or *Add a new connection…* in the same list, which adds it to `accounts.toml` and its API credentials to `.env`; if its portal login has expired, the app offers to log in. Opening, selecting and scrolling happen in both panels; the settings of the selected item are shown below the tree. The parents of the first rows in view stay pinned at the top while you scroll: click one to go to it, or its arrow to close it.
+Two accounts side by side, read-only on VCC: destinations, mappings, Interaction Plans with their applets, skills, groups, data sources, callback numbers, schedules, audio library and custom configurations. Choose an account in each panel, or *Add a new connection…* in the same list, which adds it to `accounts.toml` and its API credentials to `.env`; if its portal login has expired, the app offers to log in. Opening, selecting and scrolling happen in both panels; the settings of the selected item are shown below the tree. The parents of the first rows in view stay pinned at the top while you scroll: click one to go to it, or its arrow to close it. A click on the title of the settings goes back to the selected item in the tree. An account open in one panel is not offered in the other.
 
 | Symbol | Colour (light / dark theme) | Meaning |
 |---|---|---|
