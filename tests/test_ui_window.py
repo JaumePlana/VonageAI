@@ -10,13 +10,14 @@ import pytest
 pytest.importorskip("PySide6")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPoint, QSettings, Qt  # noqa: E402
+from PySide6.QtCore import QEvent, QObject, QPoint, QSettings, Qt  # noqa: E402
 from PySide6.QtGui import QColor  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from vccflow.portal import SessionExpired  # noqa: E402
 from vccflow.ui import inventory, theme  # noqa: E402
+from vccflow.ui.connection import NewConnection  # noqa: E402
 from vccflow.ui.inventory import Item, PlanData, ReadError  # noqa: E402
 from vccflow.ui.rows import State  # noqa: E402
 from vccflow.ui.window import MainWindow  # noqa: E402
@@ -213,6 +214,94 @@ def test_parents_stay_at_the_top_while_their_children_scroll(app, window, monkey
     QTest.mouseClick(left.pinned, Qt.MouseButton.LeftButton, pos=QPoint(x, h + 3))
     app.processEvents()
     assert not gr.expanded and not right.isExpanded(window.model.index_of(gr)) and window.current() is gr
+
+
+def test_a_click_marks_the_row_that_is_selected(app, window, monkeypatch):
+    many = {f"A{i:03}": "1" for i in range(60)}
+    monkeypatch.setattr(FakeAccount, "PLANS", {"acme-test": {"FR": many}, "acme-prod": {"FR": many}})
+    connect(app, window)
+    plans = window.ws.container("plans")
+    open_(app, window, plans)
+    open_(app, window, plans.children[0])
+    bar, selection = window.panels[0].tree.verticalScrollBar(), window.panels[0].tree.selectionModel()
+    clicks = 0
+    for tree in (p.tree for p in window.panels):
+        for start in range(200, 800, 97):  # rows cut at the top and at the bottom too
+            for y in (40, 48, 60, 200, tree.viewport().height() - 3):
+                bar.setValue(start)
+                app.processEvents()
+                wanted = window.model.row_at(tree.indexAt(QPoint(150, y)))
+                if y < tree.pinned.height():
+                    continue
+                QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(150, y))
+                app.processEvents()
+                clicks += 1
+                assert window.current() is wanted
+                assert {window.model.row_at(i) for i in selection.selectedIndexes()} == {wanted}
+    assert clicks > 40
+
+
+def test_a_panel_without_account_is_blank_and_gets_its_arrows_with_it(app, window, monkeypatch):
+    tree = window.panels[1].tree
+    app.processEvents()
+
+    def colours():
+        image = tree.viewport().grab().toImage()
+        return {image.pixel(x, y) for x in range(0, 100, 3) for y in range(0, 150, 3)}
+
+    assert len(colours()) == 1
+    connect(app, window, 0)
+    assert len(colours()) == 1
+    painted = []
+
+    class Watch(QObject):
+        def eventFilter(self, _watched, event):
+            if event.type() == QEvent.Type.Paint:
+                painted.append(event.region().boundingRect().x())
+            return False
+
+    watch = Watch()
+    tree.viewport().installEventFilter(watch)
+    connect(app, window, 1)
+    tree.viewport().removeEventFilter(watch)
+    assert 0 in painted  # from the left edge, where the arrows are
+    assert len(colours()) > 1
+
+
+def test_a_new_connection(app, window, monkeypatch):
+    def fill(dialog, writes=True):
+        assert not dialog.buttons.button(dialog.buttons.StandardButton.Save).isEnabled()
+        dialog.region.setCurrentIndex(dialog.region.findData("nam"))
+        QTest.keyClicks(dialog.account, "NewCo")
+        assert dialog.alias.text() == "NewCo"
+        QTest.keyClicks(dialog.alias, " test")  # from here on it is the user's own
+        QTest.keyClicks(dialog.account, "Ltd")
+        assert (dialog.account.text(), dialog.alias.text()) == ("NewCoLtd", "NewCo test")
+        QTest.keyClicks(dialog.client_id, "id")
+        dialog.save()
+        assert "together" in dialog.message.text() and "NewCo" not in window.config.read_text(encoding="utf-8")
+        QTest.keyClicks(dialog.secret, "s#cr'et")
+        dialog.writes.setChecked(writes)
+        dialog.save()
+        return dialog.result()
+
+    for name in ("NEWCO_TEST_CLIENT_ID", "NEWCO_TEST_CLIENT_SECRET"):
+        monkeypatch.setenv(name, "")  # so that they are removed again after the test
+        monkeypatch.delenv(name)
+    monkeypatch.setattr(NewConnection, "exec", fill)
+    monkeypatch.setitem(FakeAccount.PLANS, "NewCo test", {})
+    choice = window.panels[1].choice
+    choice.setCurrentIndex(choice.count() - 1)
+    assert choice.currentText() == "Add a new connection…"
+    window.choose(1)
+    idle(app, window)
+    assert window.ws.sides[1].account == choice.currentText() == "NewCo test"
+    assert "Writes" in window.panels[1].lock.text() and window.panels[0].choice.findText("NewCo test") > 0
+    # Giving up leaves the panel as it was.
+    monkeypatch.setattr(NewConnection, "exec", lambda self: 0)
+    choice.setCurrentIndex(choice.count() - 1)
+    window.choose(1)
+    assert choice.currentText() == "NewCo test" and window.workers[1]
 
 
 def test_compare_everything_and_read_again(app, window):

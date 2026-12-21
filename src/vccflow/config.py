@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+
+from dotenv import dotenv_values, set_key
 
 REGIONS = ("emea", "nam", "apac")
 
@@ -111,3 +115,65 @@ def load_account(name: str, path: Path, env: dict[str, str] | None = None,
     if require_portal_account and not account.portal_account:
         raise MissingPortalAccount(account)
     return account
+
+
+# An alias names files and folders too (.sessions/<alias>.json, exports/<alias>).
+ALIAS = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9 _.-]*[A-Za-z0-9_-])?")
+
+
+def _env_name(alias: str, what: str) -> str:
+    """"acme-test", "CLIENT_ID" -> ACME_TEST_CLIENT_ID."""
+    name = re.sub(r"[^A-Z0-9]+", "_", alias.upper()).strip("_")
+    return f"{'_' if name[0].isdigit() else ''}{name}_{what}"
+
+
+def add_account(path: Path, env_file: Path, alias: str, region: str, portal_account: str, client_id: str = "",
+                client_secret: str = "", allow_portal_writes: bool = False) -> None:
+    """Add an account at the end of accounts.toml, and its API credentials to .env (and to this process).
+
+    What the files hold already stays as it is. ConfigError, and nothing written, if something is not right."""
+    alias, portal_account, client_id, client_secret = (
+        x.strip() for x in (alias, portal_account, client_id, client_secret))
+    if region not in REGIONS:
+        raise ConfigError(f"Choose a region: {', '.join(REGIONS)}")
+    if not portal_account:
+        raise ConfigError("The account's name in VCC is missing")
+    if any(ord(c) < 32 for c in portal_account + client_id + client_secret):
+        raise ConfigError("A value contains a line break or another control character")
+    if not ALIAS.fullmatch(alias):
+        raise ConfigError("The alias is missing, or has other characters than letters without accents, digits, spaces, "
+                          "'-', '_' and '.'")
+    if bool(client_id) != bool(client_secret):
+        raise ConfigError("The client ID and the secret go together: enter both or neither")
+    text = path.read_bytes().decode("utf-8") if path.exists() else ""
+    known = tomllib.loads(text).get("accounts", {})
+    if alias.lower() in (k.lower() for k in known):  # Windows file names ignore letter case
+        raise ConfigError(f"There is already an account with the alias '{alias}'")
+
+    lines = [f"[accounts.{alias if re.fullmatch(r'[A-Za-z0-9_-]+', alias) else json.dumps(alias)}]",
+             f'region = "{region}"', f"portal_account = {json.dumps(portal_account, ensure_ascii=False)}"]
+    secrets = {}
+    if client_id:
+        secrets = {_env_name(alias, "CLIENT_ID"): client_id, _env_name(alias, "CLIENT_SECRET"): client_secret}
+        taken = {k.upper() for k in (*(dotenv_values(env_file) if env_file.exists() else ()), *os.environ)}
+        if clash := [k for k in secrets if k in taken]:
+            raise ConfigError(f"{clash[0]} is already in use, in .env or on this computer: choose another alias")
+        lines += [f'{key}_env = "{name}"' for key, name in zip(("client_id", "client_secret"), secrets)]
+    if allow_portal_writes:
+        lines.append("allow_portal_writes = true")
+    end = "\r\n" if "\r\n" in text else "\n"
+    gap = "" if not text else end if text.endswith("\n") else end * 2
+    new = text + gap + end.join(lines) + end
+    added = tomllib.loads(new)["accounts"]
+    if set(added) != {*known, alias}:
+        raise ConfigError(f"The account could not be added to {path}")
+
+    for name, value in secrets.items():
+        set_key(env_file, name, value, encoding="utf-8")
+    if secrets and {k: v for k, v in dotenv_values(env_file).items() if k in secrets} != secrets:
+        raise ConfigError(f"The client ID or the secret could not be saved in {env_file} as entered: "
+                          "enter it there by hand")
+    temporary = path.with_name(path.name + ".new")
+    temporary.write_bytes(new.encode("utf-8"))
+    os.replace(temporary, path)
+    os.environ.update(secrets)

@@ -139,6 +139,45 @@ def _skill_findings(applet: str, kind: str | None, a: dict, b: dict, report: dic
             report["differences"].append(_about(applet, kind, detail))
 
 
+def keyed(entries: Any) -> bool:
+    """Whether a Set Data Source's list can be compared by data source: each one has a key of its own."""
+    if not entries or not isinstance(entries, list) or not all(
+            isinstance(d, dict) and set(d) <= {"Key", "Value"} and isinstance(d.get("Key"), str) for d in entries):
+        return False
+    return len({d["Key"].lower() for d in entries}) == len(entries)
+
+
+def _data_source_findings(applet: str, kind: str | None, a: list[dict], b: list[dict], report: dict) -> None:
+    """Compare what a Set Data Source sets one by one, by data source (user, 2026-12-21). VCC ignores letter case
+    in their names. Another order matters only if a value uses a data source of the same applet."""
+    xs, ys = ({d["Key"].lower(): d for d in s} for s in (a, b))
+    for k in [*xs, *(k for k in ys if k not in xs)]:
+        x, y = xs.get(k), ys.get(k)
+        if x is None or y is None:
+            d, side = (x, "source") if y is None else (y, "target")
+            secret = SENSITIVE.search(d["Key"]) or SENSITIVE.search(str(d.get("Value")))
+            value = "(value hidden: may hold credentials)" if secret else _show(d.get("Value"))
+            report["differences"].append(_about(applet, kind, f"data source '{d['Key']}' is only in the {side}: {value}"))
+            continue
+        if x["Key"] != y["Key"]:
+            report["notes"].append(_about(applet, kind, f"data source differs only in letter case: "
+                                                        f"'{x['Key']}' / '{y['Key']}'"))
+        what = "setting data source"
+        if SENSITIVE.search(x["Key"]):
+            if any(_diff(x.get("Value"), y.get("Value"))):
+                report["differences"].append(_about(applet, kind, f"{what} {x['Key']} differs (values hidden: may hold "
+                                                                  "credentials)"))
+        else:
+            _setting_findings(applet, kind, {x["Key"]: x.get("Value")}, {x["Key"]: y.get("Value")}, report, what)
+    both = [k for k in xs if k in ys]
+    if both != [k for k in ys if k in xs]:
+        used = " ".join(str(d.get("Value")) for d in (*a, *b)).lower()
+        matters = any(f"$({k})" in used for k in both)
+        report["differences" if matters else "notes"].append(_about(
+            applet, kind, "sets the data sources both have in another order" + (
+                ", and a value uses one of them" if matters else "; no value uses another of them")))
+
+
 def _group(g: dict) -> str:
     """"Espagne (13102022002), overflow after 15 s": an ACD group as the report shows it."""
     overflow = g.get("TimedOverflow")
@@ -428,6 +467,9 @@ def compare_docs(source: dict, target: dict) -> dict:
                 _skill_findings(name, kind, sa, sb, report)
                 sa = {k: v for k, v in sa.items() if k not in SKILL_LISTS}
                 sb = {k: v for k, v in sb.items() if k not in SKILL_LISTS}
+            if keyed(sa.get("DataSources")) and keyed(sb.get("DataSources")):
+                _data_source_findings(name, kind, sa["DataSources"], sb["DataSources"], report)
+                sa, sb = ({k: v for k, v in x.items() if k != "DataSources"} for x in (sa, sb))
             if by_condition:
                 sa = {k: v for k, v in sa.items() if k != "RoutingRules"}
                 sb = {k: v for k, v in sb.items() if k != "RoutingRules"}

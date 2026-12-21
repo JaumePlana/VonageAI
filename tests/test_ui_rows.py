@@ -143,7 +143,7 @@ def test_a_different_applet_makes_its_plan_different():
     a, b = row.children[0].children
     assert (a.state, b.state, row.children[0].state) == (State.DIFFERENT, State.EQUAL, State.DIFFERENT)
     assert a.differences == ["setting x: source 1 | target 2"]
-    assert ws.details(a) == [("x", "1", "2", True)]
+    assert ws.details(a) == [("x", "1", "2", State.DIFFERENT)]
 
 
 def test_an_applet_named_with_plus_or_and_is_the_same_and_so_are_connections_to_it():
@@ -172,10 +172,10 @@ def router(*rules):
 def test_rules_keep_the_left_order_and_show_their_number():
     left, right = router(("FR", "Y"), ("DE", "X")), router(("AT", "Z"), ("DE", "X"), ("FR", "Y"))
     assert settings.applet_rows(left, right) == [
-        ("Rule: Team equals AT", "", "→ Z (rule 1 here)", True),
-        ("Rule 1: Team equals FR", "→ Y", "→ Y (rule 3 here)", False),
-        ("Rule 2: Team equals DE", "→ X", "→ X", False),
-        ("→ DefaultApplet", "→ End".removeprefix("→ "), "End", False)]
+        ("Rule: Team equals AT", "", "→ Z (rule 1 here)", "one side"),
+        ("Rule 1: Team equals FR", "→ Y", "→ Y (rule 3 here)", ""),
+        ("Rule 2: Team equals DE", "→ X", "→ X", ""),
+        ("→ DefaultApplet", "End", "End", "")]
     assert settings.applet_rows(None, right)[0][0] == "Rule 1: Team equals AT"  # only there: its own numbers
 
 
@@ -199,10 +199,10 @@ def test_uploaded_audio_is_compared_by_content_not_by_its_label():
 
     ws, row = plans(announcer("SSML30", "a"), announcer("output3 (1)", "a"))
     a = row.children[0].children[0]
-    assert a.state == State.EQUAL and "the same audio" in a.notes[0] and not ws.details(a)[0][3]
+    assert a.state == State.EQUAL and "the same audio" in a.notes[0] and ws.details(a)[0][3] == State.NEUTRAL
     ws, row = plans(announcer("SSML30", "a"), announcer("SSML30", "b"))
     a = row.children[0].children[0]
-    assert a.state == State.DIFFERENT and ws.details(a)[0][3]
+    assert a.state == State.DIFFERENT and ws.details(a)[0][3] == State.DIFFERENT
 
 
 def test_audio_files_in_their_folders():
@@ -220,6 +220,22 @@ def test_audio_files_in_their_folders():
     assert (be.state, nl.state, top.state) == (State.DIFFERENT, State.ONE_SIDE, State.EQUAL)
     be.children[0].expanded = True  # stays open when the list is read again
     assert [r.expanded for r in ws.item_rows("audio")[0].children] == [True, False]
+
+
+def test_entries_only_one_account_has_are_not_marked_as_different():
+    def sds(*keys):
+        listed, read = applet("S")
+        read["entry"]["settings"] = {"DataSources": [{"Key": k, "Value": v} for k, v in keys]}
+        return plan_data((listed, read))
+
+    ws, row = plans(sds(("Team", "DE"), ("Lang", "de")), sds(("Team", "FR"), ("Lang", "de"), ("Area", "1")))
+    s = row.children[0].children[0]
+    assert ws.details(s) == [("Data source: Area", "", "1", State.ONE_SIDE), ("Data source: Lang", "de", "de", State.NEUTRAL),
+                             ("Data source: Team", "DE", "FR", State.DIFFERENT)]
+    assert s.state == State.DIFFERENT and s.differences == [
+        "setting data source Team: source DE | target FR", "data source 'Area' is only in the target: 1"]
+    # A setting without a value is another matter: both applets have it.
+    assert settings.applet_rows({"settings": {"Voice": "Amy"}}, {"settings": {}}) == [("Voice", "Amy", "", "different")]
 
 
 # --- reading an account ---

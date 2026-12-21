@@ -337,3 +337,20 @@ def test_uploaded_audio_with_another_label_but_the_same_content_is_a_note():
     assert len(report["differences"]) == 1 and "different content" in report["differences"][0]
     # Without the content of both, only the label is left to compare.
     assert len(compare_docs(doc("SSML30", "x"), doc("Text20", None))["differences"]) == 1
+
+
+def test_set_data_sources_are_compared_by_data_source():
+    def doc(*pairs):
+        return {"plan": {}, "applets": [{"name": "S", "kind": "Set Data Source", "type": "SetDataSource", "next": {},
+                                         "settings": {"DataSources": [{"Key": k, "Value": v} for k, v in pairs]}}]}
+
+    def found(a, b, part="differences"):
+        return [f.detail for f in compare_docs(doc(*a), doc(*b))[part] if getattr(f, "applet", None)]
+
+    a, b = ("A", "1"), ("B", "2")
+    assert found([a, b], [b]) == ["data source 'A' is only in the source: 1"]
+    assert found([a], [("a", "1")]) == [] and "letter case" in found([a], [("a", "1")], "notes")[0]
+    assert found([a, b], [b, a]) == [] and "another order" in found([a, b], [b, a], "notes")[0]
+    c = ("C", "$(A)")
+    assert "another order" in found([a, c], [c, a])[0]
+    assert "hunter2" not in str(found([("Password", "hunter2")], [a]) + found([("Password", "hunter2")], [("Password", "x")]))

@@ -260,12 +260,13 @@ class Workspace:
 
     # --- details ---
 
-    def details(self, row: Row) -> list[tuple[str, str, str, bool]]:
-        """(setting, left, right, whether it is marked as different) for the panel under the tree."""
+    def details(self, row: Row) -> list[tuple[str, str, str, State]]:
+        """(setting, left, right, state) for the panel under the tree; only DIFFERENT and ONE_SIDE are marked."""
         if row.kind == APPLET:
             entries = [self.entry(row, i) for i in (0, 1)]
             mark = row.state == State.DIFFERENT and all(entries)
-            return [(k, x, y, mark and differ) for k, x, y, differ in settings.applet_rows(*entries)]
+            return [(k, x, y, State(found) if mark and found else State.NEUTRAL)
+                    for k, x, y, found in settings.applet_rows(*entries)]
         if row.kind not in (ITEM, PLAN):
             return []
         out = []
@@ -274,5 +275,9 @@ class Workspace:
             for k in _keys(a, b):
                 x, y = settings.shown(a.get(k)), settings.shown(b.get(k))
                 if x or y:
-                    out.append((k, x, y, part == "data" and k in row.differences))
+                    state = State.NEUTRAL
+                    if part == "data" and k in row.differences:
+                        entry = k.startswith(settings.ENTRIES) and (k in a) != (k in b)
+                        state = State.ONE_SIDE if entry else State.DIFFERENT
+                    out.append((k, x, y, state))
         return sorted(out, key=lambda r: settings.alphabetical(r[0]))

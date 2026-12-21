@@ -6,6 +6,7 @@ import html
 from pathlib import Path
 from typing import Any, Callable
 
+from dotenv import find_dotenv
 from PySide6.QtCore import QEvent, QSettings, Qt
 from PySide6.QtGui import QAction, QActionGroup, QBrush, QKeySequence
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QHBoxLayout, QHeaderView, QLabel, QMainWindow,
@@ -15,11 +16,13 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QHBox
 from vccflow.config import load_accounts_file
 from vccflow.portal import SessionExpired
 from vccflow.ui import inventory, texts, theme
+from vccflow.ui.connection import NewConnection
 from vccflow.ui.inventory import PLANS
 from vccflow.ui.model import PairModel, PanelTree
 from vccflow.ui.rows import APPLET, CONTAINER, PLAN, Row, Side, State, Workspace
 from vccflow.ui.worker import ALL, OPEN, SELECTED, Job, Worker
 
+ADD = object()  # the entry of the account list that adds one
 MAX_FINDINGS = 130  # pixels; a longer list scrolls
 
 
@@ -28,11 +31,8 @@ class Panel(QWidget):
 
     def __init__(self, model: PairModel, side: int, accounts: dict[str, dict]):
         super().__init__()
-        self.accounts = accounts
         self.choice = QComboBox()
-        self.choice.addItem(texts.CHOOSE, None)
-        for name in sorted(accounts, key=str.lower):
-            self.choice.addItem(name, name)
+        self.fill(accounts)
         self.choice.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         self.lock = QLabel()
         self.status = QLabel()
@@ -49,9 +49,24 @@ class Panel(QWidget):
         box.addWidget(self.tree, 1)
         self.show_account(None, False)
 
+    def fill(self, accounts: dict[str, dict]) -> None:
+        """The accounts to choose from; the chosen one stays."""
+        chosen = self.choice.currentData()
+        self.accounts = accounts
+        self.choice.clear()
+        self.choice.addItem(texts.CHOOSE, None)
+        for name in sorted(accounts, key=str.lower):
+            self.choice.addItem(name, name)
+        self.choice.insertSeparator(self.choice.count())
+        self.choice.addItem(texts.ADD, ADD)
+        self.choice.setCurrentIndex(self._place(chosen))
+
+    def _place(self, name: str | None) -> int:
+        return next((i for i in range(1, self.choice.count()) if name and self.choice.itemData(i) == name), 0)
+
     def show_account(self, name: str | None, connected: bool) -> None:
         """The header for the chosen account."""
-        self.choice.setCurrentIndex(max(self.choice.findData(name), 0))
+        self.choice.setCurrentIndex(self._place(name))
         self.button.setEnabled(name is not None)
         self.button.setText(texts.DISCONNECT if connected else texts.CONNECT)
         self.button.setToolTip(texts.DISCONNECT_TIP if connected else "")
@@ -86,7 +101,7 @@ class Details(QWidget):
         self.findings.hide()
 
     def show_item(self, title: str, findings: str, accounts: list[str | None],
-                  rows: list[tuple[str, str, str, bool]]) -> None:
+                  rows: list[tuple[str, str, str, State]]) -> None:
         self.title.setText(title)
         self.findings.setVisible(bool(findings))
         self.findings.setHtml(findings)
@@ -94,22 +109,24 @@ class Details(QWidget):
         self.findings.setFixedHeight(min(int(self.findings.document().size().height()) + 6, MAX_FINDINGS))
         self.table.setHorizontalHeaderLabels([texts.SETTING, accounts[0] or texts.LEFT, accounts[1] or texts.RIGHT])
         self.table.setRowCount(len(rows))
-        for r, (*values, marked) in enumerate(rows):
+        for r, (*values, state) in enumerate(rows):
             for c, text in enumerate(values):
                 cell = QTableWidgetItem(text)
                 if c:
                     cell.setToolTip(text[:1000])
-                if marked:
-                    cell.setForeground(QBrush(theme.colour(State.DIFFERENT)))
-                    cell.setBackground(QBrush(theme.marked()))
+                if state in theme.MARKED:
+                    cell.setForeground(QBrush(theme.colour(state)))
+                    cell.setBackground(QBrush(theme.marked(state)))
                 self.table.setItem(r, c, cell)
         self.table.resizeRowsToContents()
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, config: Path, preferences: QSettings, make_worker: Callable[[str, Path], Worker] = Worker):
+    def __init__(self, config: Path, preferences: QSettings, make_worker: Callable[[str, Path], Worker] = Worker,
+                 env_file: Path | None = None):
         super().__init__()
         self.config, self.preferences, self.make_worker = config, preferences, make_worker
+        self.env_file = env_file or config.with_name(".env")
         self.ws = Workspace()
         self.model = PairModel(self.ws, self)
         self.workers: list[Worker | None] = [None, None]
@@ -179,6 +196,7 @@ class MainWindow(QMainWindow):
     def _connect_signals(self) -> None:
         a, b = (p.tree for p in self.panels)
         b.setSelectionModel(a.selectionModel())
+        a.other, b.other = b, a
         a.selectionModel().currentRowChanged.connect(lambda *_: self.selected())
         for tree in (a, b):  # a pinned parent is drawn apart from the rows
             a.selectionModel().selectionChanged.connect(lambda *_, t=tree: t.pinned.update())
@@ -211,11 +229,28 @@ class MainWindow(QMainWindow):
 
     def choose(self, side: int) -> None:
         name = self.panels[side].choice.currentData()
+        if name is ADD:
+            now = self.workers[side].name if self.workers[side] else self.ws.sides[side].account
+            self.panels[side].show_account(now, bool(self.workers[side]))
+            name = self.new_connection()
+            if name is None:
+                return
+            self.panels[side].show_account(name, False)
         if name == self.ws.sides[side].account and self.workers[side]:
             return
         self.disconnect_side(side)
         if name:
             self.connect_side(side, name)
+
+    def new_connection(self) -> str | None:
+        """Ask for a new account and save it; return its alias, or None if the user gave up."""
+        dialog = NewConnection(self.config, self.env_file, self)
+        if dialog.exec() != NewConnection.DialogCode.Accepted:
+            return None
+        accounts = load_accounts_file(self.config)
+        for p in self.panels:
+            p.fill(accounts)
+        return dialog.alias.text().strip()
 
     def press(self, side: int) -> None:
         name = self.panels[side].choice.currentData()
@@ -586,6 +621,7 @@ def run(config: Path) -> int:
     app.setStyle("Fusion")  # the same look, and a full dark theme, on Windows, Mac and Linux
     preferences = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope, "vccflow", "vccflow")
     theme.apply(app, preferences.value("theme", "system"))
-    window = MainWindow(config, preferences)
+    # The .env the command line has read (cli.main), which is not always next to accounts.toml.
+    window = MainWindow(config, preferences, env_file=Path(find_dotenv() or config.with_name(".env")))
     window.show()
     return app.exec()

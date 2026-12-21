@@ -263,12 +263,42 @@ class PanelTree(QTreeView):
         # One panel with a horizontal scroll bar would be shorter than the other; long names end in "…".
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setAlternatingRowColors(True)
+        self.other: PanelTree | None = None  # the other panel's tree, which shares the selection
+        # A row's arrow is outside of the area Qt repaints for a change of the row.
+        model.dataChanged.connect(lambda *_: self.viewport().update())
         self.pinned = Pinned(self)
         self.verticalScrollBar().valueChanged.connect(lambda _: self.pin())
         self.use_theme()
 
     def use_theme(self) -> None:
         self.setPalette(theme.with_stripes())
+
+    def blank(self) -> bool:
+        """Whether the panel has no account: it then shows nothing at all."""
+        return not self.model().ws.sides[self.side].account
+
+    def drawRow(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        if not self.blank():
+            super().drawRow(painter, option, index)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if self.blank():
+            return
+        # Qt selects what is under the mouse after it has made the row the current one. The other panel must not
+        # scroll to that row in between, and both with it: another row would be under the mouse then.
+        self.other.setAutoScroll(False)
+        try:
+            super().mousePressEvent(event)
+        finally:
+            self.other.setAutoScroll(True)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if not event.buttons():  # moving with the button down would select row after row
+            super().mouseMoveEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if not self.blank():
+            super().mouseDoubleClickEvent(event)
 
     # --- parents at the top ---
 
@@ -296,13 +326,13 @@ class PanelTree(QTreeView):
             found.append(chain[len(found)])
 
     def pin(self) -> None:
-        self.pinned.show_rows(self.parents_above())
+        self.pinned.show_rows([] if self.blank() else self.parents_above())
 
     def paintEvent(self, event: QPaintEvent) -> None:
         super().paintEvent(event)
         # Rows were added, removed, opened or closed, or a pinned one has another text or colour.
         if self.pinned.rows or self.verticalScrollBar().value():
-            if self.parents_above() != self.pinned.rows or self.pinned.width() != self.viewport().width():
+            if ([] if self.blank() else self.parents_above()) != self.pinned.rows or self.pinned.width() != self.viewport().width():
                 QTimer.singleShot(0, self.pin)
 
     def scrollTo(self, index: QModelIndex, hint: Any = QAbstractItemView.ScrollHint.EnsureVisible) -> None:

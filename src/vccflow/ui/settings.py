@@ -10,6 +10,7 @@ import secrets
 from typing import Any
 
 from vccflow import compare, export, portal
+from vccflow.ui import texts
 
 SENSITIVE = compare.SENSITIVE
 REFERENCE = re.compile(r"[$#]\([^()]*\)")  # $(data source) and #(custom configuration) name a value, they don't hold it
@@ -19,6 +20,10 @@ VALUES = re.compile(r"value$", re.I)
 KEY_FILE = "ui-cache.key"
 MAX_SHOWN = 4000
 RULE = "Rule: "
+SOURCE = "Data source: "
+# The settings that are entries of a list, by how their name starts.
+ENTRIES = (RULE, SOURCE, "Skill: ", "Dynamic skill: ", "Group ", "Audio: ", f"{texts.F_PROPERTY} ",
+           f"{texts.F_SPECIAL_DAY} ")
 CHECKSUM = " (checksum "  # of an audio file's content: what is compared, not the name
 WEEK = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
@@ -120,6 +125,9 @@ def flatten(entry: dict | None, rules_at: dict[str, int] | None = None) -> dict[
                 _put(out, f"{RULE}{compare._rule_text(r)}", f"→ {nxt.pop(f'RoutingRules.{i}', '') or '(no applet)'}")
                 if rules_at is not None:
                     rules_at[list(out)[-1]] = i + 1
+    if compare.keyed(settings.get("DataSources")):
+        for d in settings.pop("DataSources"):
+            out[SOURCE + d["Key"]] = shown(d.get("Value"))
     if kind == export.SKILL_TAGGER:
         for key, what in compare.SKILL_LISTS.items():
             for s in settings.pop(key, None) or []:
@@ -147,14 +155,19 @@ def alphabetical(name: str) -> tuple:
     return [(0, int(p), "") if p.isdecimal() else (1, 0, p) for p in re.split(r"(\d+)", low) if p], 0
 
 
-def _differ(x: str, y: str) -> bool:
+def difference(name: str, a: dict[str, str], b: dict[str, str]) -> str:
+    """"" (the same), "different", or "one side": an entry of a list (a rule, a data source...) that only one of
+    them has (user, 2026-12-21). Another setting without a value is a difference: both have the setting."""
+    if (name in a) != (name in b) and name.startswith(ENTRIES):
+        return "one side"
+    x, y = a.get(name, ""), b.get(name, "")
     if CHECKSUM in x and CHECKSUM in y:
         x, y = (v.rsplit(CHECKSUM, 1)[1] for v in (x, y))
-    return compare._norm(x) != compare._norm(y)
+    return "different" if compare._norm(x) != compare._norm(y) else ""
 
 
-def applet_rows(left: dict | None, right: dict | None) -> list[tuple[str, str, str, bool]]:
-    """(setting, left, right, whether they differ), alphabetically; a Data Router's rules come first, in the
+def applet_rows(left: dict | None, right: dict | None) -> list[tuple[str, str, str, str]]:
+    """(setting, left, right, difference()), alphabetically; a Data Router's rules come first, in the
     left one's order and with their number (user, 2026-12-21). A number that is another one on the right is
     said there: one rule more moves all the next ones, which is no difference by itself."""
     at_left, at_right = {}, {}
@@ -165,11 +178,10 @@ def applet_rows(left: dict | None, right: dict | None) -> list[tuple[str, str, s
         n, m = at_left.get(k), at_right.get(k)
         number = n or (m if left is None else None)
         label = f"Rule {number}: {k.removeprefix(RULE)}" if number else k
-        out.append((label, x, f"{y} (rule {m} here)" if m and m != number else y, _differ(x, y)))
+        out.append((label, x, f"{y} (rule {m} here)" if m and m != number else y, difference(k, a, b)))
     rest = {k for k in (*a, *b) if k not in at_left and k not in at_right}
     for k in sorted(rest, key=alphabetical):
-        x, y = a.get(k, ""), b.get(k, "")
-        out.append((k, x, y, _differ(x, y)))
+        out.append((k, a.get(k, ""), b.get(k, ""), difference(k, a, b)))
     return out
 
 

@@ -88,6 +88,7 @@ TYPES_DIFFER = "The applet type is different: {} / {}"
 
 # Panels
 CHOOSE = "Choose an account…"
+ADD = "Add a new connection…"
 CONNECT = "Connect"
 DISCONNECT = "Disconnect"
 DISCONNECT_TIP = "Empties this panel. It does not log you out of VCC."
@@ -104,6 +105,20 @@ READY = "Ready"
 LOGIN_TITLE = "Portal login"
 LOGIN_ASK = "The portal login for '{}' has expired or is missing.\n\nLog in now? A browser window opens for it."
 ERROR_TITLE = "'{}' could not be connected"
+
+# New connection
+NEW_TITLE = "New connection"
+NEW_REGION = "Region *"
+NEW_CHOOSE_REGION = "Choose a region…"
+REGIONS = {"emea": "EMEA", "nam": "NAM", "apac": "APAC"}
+NEW_ACCOUNT = "Account *"
+NEW_ACCOUNT_TIP = "The VCC account's name as the portal shows it. vccflow refuses a login to any other account."
+NEW_ALIAS = "Alias *"
+NEW_ALIAS_TIP = "The name this app and the command line use for it."
+NEW_CLIENT_ID = "Client ID"
+NEW_SECRET = "Secret"
+NEW_OPTIONAL = "optional"
+NEW_WRITES = "Allow writing (vccflow may change this account)"
 
 # Details
 SETTING = "Setting"

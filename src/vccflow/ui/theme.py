@@ -24,7 +24,8 @@ SYMBOLS = {State.EQUAL: "=", State.ONE_SIDE: "+", State.DIFFERENT: "≠", State.
 SELECTION = ("#CFE4FA", "#2F4B66")
 STRIPE = ("#EEF3F8", "#363C43")  # every second row
 PINNED = ("#DDE6EF", "#3E4751")  # the parents kept at the top of a tree
-MARKED = ("#FDE7E7", "#4A2A2A")  # background of a setting that differs
+# Background of a setting that differs, or that only one account has.
+MARKED = {State.DIFFERENT: ("#FDE7E7", "#4A2A2A"), State.ONE_SIDE: ("#F5E8F9", "#40304A")}
 
 
 def apply(app: QApplication, name: str) -> None:
@@ -62,8 +63,8 @@ def with_stripes() -> QPalette:
     return palette
 
 
-def marked() -> QColor:
-    return QColor(MARKED[is_dark()])
+def marked(state: State) -> QColor:
+    return QColor(MARKED[state][is_dark()])
 
 
 def icon(state: State) -> QIcon:
