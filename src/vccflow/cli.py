@@ -810,14 +810,23 @@ def cmd_har(args: argparse.Namespace) -> None:
 
 
 def cmd_login(args: argparse.Namespace) -> None:
-    from vccflow.portal_login import login
+    from vccflow.portal_login import login_and_check
 
     # The one command that works without portal_account: it is how the name is found out.
     account = load_account(args.account, Path(args.config), require_portal_account=False)
-    path = login(account, browser_channel=args.browser)
-    signed_in = PortalClient(account).signed_in_account()
-    check_portal_account(account, signed_in)
+    signed_in, path = login_and_check(account, args.browser)
     print(f"You have been logged in to '{signed_in}'. Session saved to {path}")
+
+
+def cmd_ui(args: argparse.Namespace) -> int:
+    """The desktop app. PySide6 is an optional dependency, needed only here."""
+    try:
+        from vccflow.ui.window import run
+    except ModuleNotFoundError as e:
+        if not (e.name or "").startswith(("PySide6", "shiboken6")):
+            raise
+        raise ConfigError('The desktop app needs PySide6. Install it with: pip install -e ".[ui]"') from e
+    return run(Path(args.config))
 
 
 def cmd_applets(args: argparse.Namespace) -> None:
@@ -1038,6 +1047,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = with_account(sub.add_parser("login", help="sign in to the portal in a browser and save the session"))
     p.add_argument("--browser", default="chrome", help="browser channel: chrome (default) or msedge")
     p.set_defaults(func=cmd_login)
+
+    p = sub.add_parser("ui", help="open the desktop app: two accounts side by side (read-only on VCC)")
+    p.set_defaults(func=cmd_ui)
 
     p = with_account(sub.add_parser("applets", help="list the applets of a plan (portal)"))
     p.add_argument("plan", help="plan ID, or plan name if the account has API credentials")

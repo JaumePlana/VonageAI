@@ -1,0 +1,130 @@
+"""Every text the UI shows, in English. A translation replaces this module's values."""
+
+APP = "vccflow"
+
+# Tree, first level
+CONTAINERS = {
+    "destinations": "Destinations",
+    "mappings": "Mappings",
+    "plans": "Interaction Plans",
+    "skills": "Skills",
+    "groups": "Groups",
+    "data-sources": "Data Sources",
+    "callback-numbers": "Callback Numbers",
+    "schedules": "Schedules",
+    "audio": "Audio Library",
+    "custom-configurations": "Custom Configurations",
+}
+READING = "reading…"
+NOT_AVAILABLE = "could not be read"
+NO_NAME = "(no name)"
+SETTINGS_READ = "settings read {}"
+
+# States
+ONLY_IN = "Only in {}"
+DIFFERENT_INSIDE = "Something inside it is different or in one account only"
+STATES = {
+    "neutral": "Nothing to compare with",
+    "equal": "The same in both accounts",
+    "different": "Different",
+    "unknown": "In both accounts, not compared yet",
+}
+LEGEND = {
+    "equal": "the same",
+    "one side": "in one account only",
+    "different": "different",
+    "unknown": "not compared yet",
+}
+
+# Settings
+F_NAME = "Name"
+F_ID = "ID"
+F_DISPLAY_ID = "Display ID"
+F_DESCRIPTION = "Description"
+F_UPDATED = "Last updated"
+F_UPDATED_BY = "Last updated by"
+F_PROPERTY = "Property"
+F_REPORTING_GROUP = "Reporting group"
+F_INITIAL_APPLET = "Initial applet"
+F_CLID = "Outbound CLID"
+F_CLID_NUMBER = "Outbound CLID number"
+F_ALLOW_TRANSFER = "Allow transfer"
+F_ALLOW_SCV_TRANSFER = "Allow SCV transfer"
+F_DTMF_TRANSFER = "DTMF transfer"
+F_NON_VOICE = "External non-voice processing"
+F_RESTRICTION = "Applet restriction level"
+F_PLAN = "Interaction Plan"
+F_TO = "To address"
+F_FROM = "From address"
+F_OTHER_RULES = "Other rules"
+F_PRIORITY = "Priority"
+F_TAGS = "Tags"
+F_IMPLICIT = "implicit"
+F_VALID_FROM = "Valid from"
+F_CHANNEL = "Channel"
+F_ADDRESS = "Address"
+F_ACTIVE = "Active"
+F_SERVICE_NAME = "Service name for reporting"
+F_DDIS = "Telephony server DDIs"
+F_MAX_UNEXPECTED = "Maximum unexpected time"
+F_MAX_WRAP_UP = "Maximum wrap-up time"
+F_NUMBER = "Number"
+F_LANGUAGE = "Language"
+F_RECORD = "Record"
+F_WITHHOLD = "Withhold CLID"
+F_DEFAULT = "Account default"
+F_TIMEZONE = "Time zone"
+F_DEFAULT_STATUS = "Default status"
+F_STATUSES = "Service statuses"
+F_24_HOURS = "24-hour format"
+F_SPECIAL_DAY = "Special day"
+F_DISABLED = "disabled"
+F_SIZE = "Size"
+
+NO_DATA_SOURCES = "The account has no Announcer, Set Data Source or Data Connector to read this list from."
+NO_CUSTOM_CONFIGURATIONS = "The account has no Data Connector to read this list from."
+NAMES_DIFFER = "The names are written differently: '{}' / '{}'"
+TYPES_DIFFER = "The applet type is different: {} / {}"
+
+# Panels
+CHOOSE = "Choose an account…"
+CONNECT = "Connect"
+DISCONNECT = "Disconnect"
+DISCONNECT_TIP = "Empties this panel. It does not log you out of VCC."
+LOCKED = "🔒 Read-only"
+LOCKED_TIP = "allow_portal_writes is off for this account in accounts.toml: vccflow cannot change it."
+UNLOCKED = "🔓 Writes allowed"
+UNLOCKED_TIP = "allow_portal_writes is on for this account in accounts.toml. This version of the UI only reads."
+CONNECTING = "Connecting…"
+WAITING_LOGIN = "Waiting for the login in the browser window…"
+READS_LEFT = "{}: {} left to read"
+READY = "Ready"
+
+# Login
+LOGIN_TITLE = "Portal login"
+LOGIN_ASK = "The portal login for '{}' has expired or is missing.\n\nLog in now? A browser window opens for it."
+ERROR_TITLE = "'{}' could not be connected"
+
+# Details
+SETTING = "Setting"
+LEFT = "Left"
+RIGHT = "Right"
+DETAILS_EMPTY = "Select an item to see its settings in both accounts."
+DETAILS_READING = "Reading the settings…"
+DIFFERENCES = "Differences"
+NOTES = "Notes"
+SOURCE_TARGET = "Source is {} (left), target is {} (right)."
+AUDIO_NOTE = "Audio files are compared by name and size, not by content."
+ERROR = "Could not be read"
+
+# Menus
+MENU_FILE = "&File"
+MENU_VIEW = "&View"
+MENU_COMPARE = "&Compare"
+MENU_THEME = "&Theme"
+EXIT = "E&xit"
+THEMES = {"system": "Follow the &system", "light": "&Light", "dark": "&Dark"}
+REFRESH = "&Read the selected item again"
+COMPARE_ALL = "Compare &everything"
+COMPARE_ALL_TIP = "Reads every list and every plan both accounts have. About 10 seconds per plan and account."
+STOP = "&Stop reading"

@@ -6,7 +6,7 @@ import json
 import time
 
 from vccflow.config import Account
-from vccflow.portal import SESSIONS_DIR, session_file
+from vccflow.portal import SESSIONS_DIR, PortalClient, check_portal_account, session_file
 
 LOGIN_TIMEOUT_S = 300
 
@@ -42,3 +42,12 @@ def login(account: Account, browser_channel: str = "chrome") -> str:
     path = session_file(account)
     path.write_text(json.dumps(state, indent=2), encoding="utf-8")
     return str(path)
+
+
+def login_and_check(account: Account, browser_channel: str = "chrome") -> tuple[str, str]:
+    """login(), then make sure it is the configured VCC account (else the saved login is removed).
+    Return (the account signed in to, the session file)."""
+    path = login(account, browser_channel=browser_channel)
+    signed_in = PortalClient(account).signed_in_account()
+    check_portal_account(account, signed_in)
+    return signed_in, path

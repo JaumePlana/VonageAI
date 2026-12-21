@@ -2,7 +2,15 @@
 
 Goals and background: [CONTEXT.md](CONTEXT.md). Setup and usage: [README.md](README.md).
 
-## Resume here (2026-12-19; committed and pushed; resume next week)
+## Resume here (2026-12-21; UI version 1 built, committed and pushed)
+
+**2026-12-21: desktop app `vccflow ui`, version 1: tree view, read-only** (user): two accounts side by side like FileZilla / WinSCP / Beyond Compare. Usage in README ("Desktop app").
+- Decided with the user: Python + Qt (PySide6-Essentials, optional extra `ui`), English with every text in `ui/texts.py` for a later translation; black/white = the same, purple = one account only, red = different, grey = not compared yet; pairing by name (destinations, callback numbers too), groups as an import matches them: ID and name, then name, then ID (ID first paired 38 unrelated Viessmann groups); writes only with confirmation and never where `allow_portal_writes` is off (Visio and UAT sheets need no confirmation).
+- Code in `src/vccflow/ui/`: `inventory.py` (reads an account), `settings.py` (secrets replaced by a keyed hash, key in `.sessions/ui-cache.key`; settings as rows), `rows.py` (pairing, states; applets through `compare.compare_docs`), all without Qt; `worker.py` (one thread per account, priorities), `model.py`, `theme.py`, `window.py`. Shared with the command line: `export.read_applet`, `portal_login.login_and_check`.
+- Checked: applets marked as `compare-exports` does on 6 pairs of saved plans; plans, mappings, skills and groups read live from both Viessmann accounts with the API credentials. **Not checked live** (portal logins expired): login from the app, destinations, data sources, custom configurations, applets; for Viessmann also schedules, callback numbers, audio library.
+- Next: the user tries it with real logins. Version 2: toolbar and context menu (copy, import, rename, delete with confirmation; Visio, UAT sheets). Version 3: the remaining commands, data source usage, the .exe for colleagues (needs a per-user place for accounts, secrets, logins and exports, which are relative to the project folder now). A Mac app must be built on a Mac.
+
+## Earlier: 2026-12-19
 
 **2026-12-19: new project skill `uat-sheet-update`** (`.claude/skills/uat-sheet-update/`, user): a test sheet after a design change, keeping the testers' work. Scripts: `export_for_uat.py` (export, `--drop-custom-day temp`), `merge_sheet.py` (the update: same / wording (yellow, status kept) / changed (Retest planned if it had a status, note in K built from steps, Voice Call lines and test data; `--note`, `--rename`, `--force-changed`, `--keep-data`) / new (no status); testers' own TCs kept; progress rows for new sheets; rich text kept), `merge_testers.py` (three-way: base, testers' copy, current; TCs matched by title; conflicts listed), `compare_sheets.py` (content diff + status counts). Checked: merge_testers on the 12-15 files = the merged sheet of 12-15 (identical content); merge_sheet on the 12-18 inputs = the 12-18 result except the 10 notes' wording.
 - Next: FR testers go on in `exports/Tests-Viessmann/Vonage_SCV FR UAT TestSheet.xlsx` (updated 2026-12-18); open: French text for Announcer Enter Order Number, English placeholder before the French in Announcer Enter Case Number, the definitive Dispatching recordings.

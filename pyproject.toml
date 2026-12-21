@@ -18,6 +18,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+ui = ["PySide6-Essentials>=6.8"]  # the desktop app (vccflow ui); 6.8: light/dark theme can be chosen
 
 [project.scripts]
 vccflow = "vccflow.cli:main"

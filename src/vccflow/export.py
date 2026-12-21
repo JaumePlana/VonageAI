@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from vccflow.portal import (ACD, ACD_DATA_SOURCES, CI_PAGE, COLLECT_INPUT, DIAL_IN_CONFIG, DIC_PAGE, SHIM, SHIM_IVR_BOXES, SKILL_TIME_KEYS,
-                            PortalClient, PortalError, acd_settings, collect_input_settings, dial_in_config_empty,
+                            PortalClient, PortalError, SessionExpired, acd_settings, collect_input_settings, dial_in_config_empty,
                             dial_in_config_settings)
 
 FORMAT = "vccflow.plan/1"
@@ -770,6 +770,26 @@ def export_applet(portal: PortalClient, plan_id: str, applet: dict, media_dir: P
     return entry
 
 
+def read_applet(portal: PortalClient, plan_id: str, applet: dict, media_dir: Path, listed: list[dict] | None = None,
+                log: Callable[[str], None] = print) -> dict:
+    """export_applet(), or the fields of its editor page for a type vccflow cannot export yet. An expired
+    login is raised, not taken for an unknown type."""
+    try:
+        return export_applet(portal, plan_id, applet, media_dir, listed)
+    except SessionExpired:
+        raise
+    except PortalError as e:
+        log(f"    NOTE: cannot be imported yet, saving its editor page fields: {e}")
+        entry = {"name": applet["name"], "kind": applet["appletType"], "unsupported": str(e)}
+        try:
+            entry["form"] = portal.get_applet_form(applet)  # still lets exports be compared
+        except SessionExpired:
+            raise
+        except PortalError as form_error:
+            log(f"    WARNING: could not read its editor page: {form_error}")
+        return entry
+
+
 def _used_schedules(schedules: Any, applets: list[dict], log: Callable[[str], None]) -> list[dict]:
     """The definitions of the schedules the plan's Schedule Routers use (schedules: a SchedulesClient for
     the account, admin:read), so a copy can clone one the target account lacks. None without the API."""
@@ -836,16 +856,7 @@ def export_plan(
     applets = []
     for a in sorted(listing.get("applets", []), key=lambda x: x["name"].lower()):
         log(f"  {a['name']} ({a['appletType']})")
-        try:
-            applets.append(export_applet(portal, plan_id, a, media_dir, listed))
-        except PortalError as e:
-            log(f"    NOTE: cannot be imported yet, saving its editor page fields: {e}")
-            entry = {"name": a["name"], "kind": a["appletType"], "unsupported": str(e)}
-            try:
-                entry["form"] = portal.get_applet_form(a)  # still lets exports be compared
-            except PortalError as form_error:
-                log(f"    WARNING: could not read its editor page: {form_error}")
-            applets.append(entry)
+        applets.append(read_applet(portal, plan_id, a, media_dir, listed, log))
 
     names = {a["name"] for a in applets}
     for a in applets:

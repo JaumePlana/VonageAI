@@ -1,0 +1,242 @@
+"""The window, with made-up accounts: no VCC, no login, nothing on screen."""
+
+import os
+import sys
+import threading
+import time
+
+import pytest
+
+pytest.importorskip("PySide6")
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import QSettings  # noqa: E402
+from PySide6.QtGui import QColor  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from vccflow.portal import SessionExpired  # noqa: E402
+from vccflow.ui import inventory, theme  # noqa: E402
+from vccflow.ui.inventory import Item, PlanData, ReadError  # noqa: E402
+from vccflow.ui.rows import State  # noqa: E402
+from vccflow.ui.window import MainWindow  # noqa: E402
+from vccflow.ui.worker import Worker  # noqa: E402
+
+TOML = """
+[accounts.acme-test]
+region = "emea"
+portal_account = "AcmeTest"
+allow_portal_writes = true
+[accounts.acme-prod]
+region = "emea"
+portal_account = "AcmeProd"
+"""
+
+
+class FakeAccount:
+    """Stands for inventory.Connection. PLANS: plan -> {applet: setting}, per account."""
+
+    PLANS = {"acme-test": {"FR": {"A": "1", "B": "1"}, "Only test": {"Z": "1"}},
+             "acme-prod": {"FR": {"A": "1", "B": "2", "C": "1"}}}
+    expired: set = set()
+    calls: list = []
+    gate: threading.Event | None = None
+
+    def __init__(self, account):
+        if account.name in self.expired:
+            raise SessionExpired("expired")
+        self.name = account.name
+
+    def load(self, key):
+        self.calls.append((self.name, key))
+        if key == "plans":
+            return [Item(n, f"{self.name}/{n}") for n in self.PLANS[self.name]]
+        if key == "schedules" and self.name == "acme-prod":
+            raise ReadError("not allowed")
+        return [Item(n, raw={"groupDisplayId": n, "channel": "pstn", "address": n})
+                for n in ("Sales", f"Only {self.name}")]
+
+    def list_applets(self, plan_id):
+        applets = self.PLANS[self.name][plan_id.split("/")[1]]
+        return PlanData([{"name": n, "guid": n, "appletType": "Set Data Source"} for n in applets])
+
+    def read_applet(self, plan_id, applet, listing):
+        self.calls.append((self.name, plan_id, applet["name"]))
+        if self.gate:
+            self.gate.wait(5)
+        value = self.PLANS[self.name][plan_id.split("/")[1]][applet["name"]]
+        return {"readAt": "2026-12-21T10:00:00", "entry": {
+            "name": applet["name"], "kind": "Set Data Source", "type": "SetDataSource", "settings": {"x": value}, "next": {}}}
+
+
+@pytest.fixture(scope="module")
+def app():
+    yield QApplication.instance() or QApplication([])
+
+
+@pytest.fixture
+def window(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(inventory, "EXPORTS", tmp_path / "exports")
+    monkeypatch.setattr(FakeAccount, "calls", [])
+    monkeypatch.setattr(FakeAccount, "expired", set())
+    config = tmp_path / "accounts.toml"
+    config.write_text(TOML, encoding="utf-8")
+    w = MainWindow(config, QSettings(str(tmp_path / "ui.ini"), QSettings.Format.IniFormat),
+                   lambda name, path: Worker(name, path, FakeAccount))
+    broken = []  # an exception in a Qt callback is only printed, not raised
+    monkeypatch.setattr(sys, "excepthook", lambda *e: broken.append(e))
+    monkeypatch.setattr(w, "ask_login", lambda name: False)
+    monkeypatch.setattr(w, "show_error", lambda name, message: pytest.fail(message))
+    w.show()
+    yield w
+    w.close()
+    assert not broken
+
+
+def wait(app, done, seconds=5):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        app.processEvents()
+        if done():
+            return
+        time.sleep(0.005)
+    raise AssertionError("not done in time")
+
+
+def idle(app, w):
+    wait(app, lambda: not any(x and x.pending() for x in w.workers))
+    for _ in range(3):
+        app.processEvents()
+    wait(app, lambda: not any(x and x.pending() for x in w.workers))
+
+
+def connect(app, w, *sides):
+    for side in sides or (0, 1):
+        w.connect_side(side, ("acme-test", "acme-prod")[side])
+    idle(app, w)
+
+
+def open_(app, w, row, side=0):
+    w.panels[side].tree.expand(w.model.index_of(row, 0))
+    idle(app, w)
+
+
+def child(row, name):
+    return next(r for r in row.children if any(i and i.name == name for i in r.items))
+
+
+def test_panels_start_blank_and_show_the_lock(app, window):
+    c = window.ws.container("skills")
+    assert window.model.index_of(c).data() is None and not window.model.hasChildren(window.model.index_of(c))
+    connect(app, window)
+    assert "Read-only" in window.panels[1].lock.text() and "Writes" in window.panels[0].lock.text()
+    assert window.model.index_of(c, 1).data() == "Skills"
+
+
+def test_opening_a_list_in_one_panel_opens_and_reads_it_in_both(app, window):
+    connect(app, window)
+    skills = window.ws.container("skills")
+    open_(app, window, skills, side=1)
+    for p in window.panels:
+        assert p.tree.isExpanded(window.model.index_of(skills))
+    assert {c for c in FakeAccount.calls if c[1] == "skills"} == {("acme-test", "skills"), ("acme-prod", "skills")}
+    only = child(skills, "Only acme-test")
+    assert only.state == State.ONE_SIDE and child(skills, "Sales").state == State.EQUAL
+    assert window.model.index_of(only, 0).data() == "Only acme-test" and window.model.index_of(only, 1).data() is None
+    # Shown on the same line in both panels.
+    trees = [p.tree for p in window.panels]
+    rects = [t.visualRect(window.model.index_of(only, i)) for i, t in enumerate(trees)]
+    assert rects[0].height() and (rects[0].top(), rects[0].height()) == (rects[1].top(), rects[1].height())
+    window.panels[0].tree.collapse(window.model.index_of(skills))
+    assert not window.panels[1].tree.isExpanded(window.model.index_of(skills))
+
+
+def test_a_list_opened_before_the_second_account_connects(app, window):
+    connect(app, window, 0)
+    skills = window.ws.container("skills")
+    open_(app, window, skills)
+    assert {r.state for r in skills.children} == {State.NEUTRAL}
+    connect(app, window, 1)
+    assert skills.state == State.DIFFERENT and all(p.tree.isExpanded(window.model.index_of(skills)) for p in window.panels)
+
+
+def test_opening_a_plan_compares_its_applets(app, window):
+    connect(app, window)
+    plans = window.ws.container("plans")
+    open_(app, window, plans)
+    fr = child(plans, "FR")
+    assert fr.state == State.UNKNOWN
+    open_(app, window, fr)
+    assert [child(fr, n).state for n in "ABC"] == [State.EQUAL, State.DIFFERENT, State.ONE_SIDE]
+    assert fr.state == State.DIFFERENT
+    assert ("acme-prod", "acme-prod/FR", "C") not in FakeAccount.calls  # nothing to compare: read only when selected
+    window.panels[0].tree.setCurrentIndex(window.model.index_of(child(fr, "C")))
+    idle(app, window)
+    assert window.details.table.item(0, 2).text() == "1"
+    window.panels[0].tree.setCurrentIndex(window.model.index_of(child(fr, "B")))
+    assert [window.details.table.item(0, c).text() for c in range(3)] == ["x", "1", "2"]
+    assert window.details.table.item(0, 1).foreground().color() == theme.colour(State.DIFFERENT)
+    # Saved for the next time, for both accounts.
+    assert len(list(inventory.EXPORTS.glob("*/ui-cache/*.json"))) == 2
+
+
+def test_compare_everything_and_read_again(app, window):
+    connect(app, window)
+    window.compare_everything()
+    idle(app, window)
+    plans = window.ws.container("plans")
+    assert child(plans, "FR").state == State.DIFFERENT and not window.everything
+    assert not [c for c in FakeAccount.calls if "Z" in c]  # a plan of one account only is not read
+    assert window.ws.container("skills").state == State.DIFFERENT
+    before = len(FakeAccount.calls)
+    window.panels[0].tree.setCurrentIndex(window.model.index_of(child(plans, "FR")))
+    window.refresh()
+    idle(app, window)
+    assert len(FakeAccount.calls) == before + 4  # A and B, in both accounts
+    assert child(plans, "FR").state == State.DIFFERENT and window.current() is child(plans, "FR")
+
+
+def test_a_list_one_account_refuses(app, window):
+    connect(app, window)
+    s = window.ws.container("schedules")
+    open_(app, window, s)
+    assert window.model.index_of(s, 1).data() == "Schedules — could not be read"
+    assert {r.state for r in s.children} == {State.NEUTRAL}  # not "only in acme-test"
+    window.panels[0].tree.setCurrentIndex(window.model.index_of(s))
+    assert "not allowed" in window.details.findings.toPlainText()
+
+
+def test_stop_and_disconnect_while_reading(app, window, monkeypatch):
+    gate = threading.Event()
+    monkeypatch.setattr(FakeAccount, "gate", gate)
+    connect(app, window)
+    plans = window.ws.container("plans")
+    open_(app, window, plans)
+    fr = child(plans, "FR")
+    window.panels[0].tree.expand(window.model.index_of(fr))
+    wait(app, lambda: any(len(c) == 3 for c in FakeAccount.calls))
+    window.stop_reading()
+    window.disconnect_side(1)
+    gate.set()
+    idle(app, window)
+    assert window.ws.sides[1].account is None and window.ws.sides[0].account == "acme-test"
+    assert child(plans, "FR").items[1] is None and child(plans, "FR").state == State.NEUTRAL
+
+
+def test_an_expired_login_asks_before_opening_the_browser(app, window, monkeypatch):
+    asked = []
+    monkeypatch.setattr(FakeAccount, "expired", {"acme-prod"})
+    monkeypatch.setattr(window, "ask_login", lambda name: asked.append(name))
+    connect(app, window, 1)
+    assert asked == ["acme-prod"] and window.workers[1] is None
+    assert window.panels[1].button.text() == "Connect"
+
+
+def test_the_theme_changes_the_colours_and_is_remembered(app, window):
+    connect(app, window)
+    for name, purple in (("dark", "#CE93D8"), ("light", "#7B1FA2")):
+        window.set_theme(name)
+        app.processEvents()
+        if theme.is_dark() != (name == "dark"):
+            pytest.skip("this platform does not change the colour scheme")
+        assert theme.colour(State.ONE_SIDE) == QColor(purple)
+    assert window.preferences.value("theme") == "light"
