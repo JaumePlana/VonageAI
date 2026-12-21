@@ -438,12 +438,21 @@ def compare_docs(source: dict, target: dict) -> dict:
             if prop not in bm or prop not in am:
                 side = "target" if prop not in bm else "source"
                 diffs.append(_about(name, kind, f"audio {prop} is missing in the {side}"))
-            elif am[prop].get("name") != bm[prop].get("name"):
-                diffs.append(_about(name, kind, f"audio name: source '{am[prop].get('name')}' | "
-                                                f"target '{bm[prop].get('name')}'"))
-            elif am[prop].get("sha256") and bm[prop].get("sha256") and am[prop]["sha256"] != bm[prop]["sha256"]:
+                continue
+            # The content decides, not the label VCC keeps for an upload ("SSML30"; user, 2026-12-21).
+            x, y = am[prop].get("name"), bm[prop].get("name")
+            named = f"audio name: source '{x}' | target '{y}'"
+            if not (am[prop].get("sha256") and bm[prop].get("sha256")):
+                if x != y:
+                    diffs.append(_about(name, kind, named))
+            elif am[prop]["sha256"] == bm[prop]["sha256"]:
+                if x != y:
+                    report["notes"].append(_about(name, kind, f"{named}: the same audio, the content is identical"))
+            elif x != y:
+                diffs.append(_about(name, kind, f"audio {prop} has different content: source '{x}' | target '{y}'"))
+            else:
                 # Files VCC keeps under a GUID (ACD, Dial In Config) have no name: the slot says which one.
-                what = f"'{am[prop]['name']}'" if am[prop].get("name") else prop
+                what = f"'{x}'" if x else prop
                 diffs.append(_about(name, kind, f"audio {what} has different content"))
 
     for key, label in (("initialApplet", "initial applet"), ("reportingGroupName", "reporting group")):

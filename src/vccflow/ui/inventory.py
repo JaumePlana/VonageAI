@@ -24,7 +24,6 @@ from vccflow.ui import settings, texts
 
 EXPORTS = Path("exports")
 CACHE = "ui-cache"
-WEEK = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
 
 class ReadError(Exception):
@@ -41,6 +40,7 @@ class Item:
     data: dict[str, Any] = field(default_factory=dict)
     info: dict[str, Any] = field(default_factory=dict)
     raw: Any = None
+    label: str = ""  # shown in the tree instead of the name: a file without its folders
 
 
 @dataclass
@@ -74,7 +74,7 @@ def _any_case(i: Item) -> Any:
     return i.name.lower() or None
 
 
-PLANS = "plans"
+PLANS, AUDIO = "plans", "audio"
 CONTAINERS = (
     # A name can be used in two channels, and for two numbers: the same number pairs first.
     Container("destinations", (lambda i: (i.raw["channel"], i.name, i.raw["address"]),
@@ -92,7 +92,7 @@ CONTAINERS = (
     Container("callback-numbers", (lambda i: (i.name, i.raw.get("clid"), i.raw.get("language")),
                                    lambda i: (i.name, i.raw.get("language")) if i.name else None, _name, _any_case)),
     Container("schedules", (_name,)),  # VCC: schedule names are case-sensitive
-    Container("audio", (_name, _any_case)),
+    Container(AUDIO, (_name, _any_case)),
     Container("custom-configurations", (_name, _any_case)),
 )
 
@@ -111,7 +111,7 @@ def _schedule(raw: dict) -> dict[str, Any]:
 
     out = {texts.F_TIMEZONE: s.get("timezone"), texts.F_DEFAULT_STATUS: s.get("defaultTarget"),
            texts.F_STATUSES: ", ".join(sorted(s.get("targets") or [])), texts.F_24_HOURS: s.get("is24HourFormat")}
-    out.update({d.capitalize(): slots((s.get("dayOfWeek") or {}).get(d)) for d in WEEK})
+    out.update({d.capitalize(): slots((s.get("dayOfWeek") or {}).get(d)) for d in settings.WEEK})
     for c in s.get("customDays") or []:
         off = "" if c.get("enabled", True) else f" ({texts.F_DISABLED})"
         out[f"{texts.F_SPECIAL_DAY} {c['name']}"] = f"{c['date']}{off}: {slots(c.get('dayDefinition'))}"
@@ -235,7 +235,7 @@ class Connection:
         }) for s in self._api(SchedulesClient)]
 
     def _load_audio(self) -> list[Item]:
-        return [Item("/".join(x for x in (f.get("relativePath"), f.get("fileName")) if x), raw=f,
+        return [Item("/".join(x for x in (f.get("relativePath"), f.get("fileName")) if x), raw=f, label=f["fileName"],
                      data={texts.F_SIZE: f.get("size")}, info={texts.F_UPDATED: f.get("lastModified")})
                 for f in self._api(AudioLibraryClient)]
 

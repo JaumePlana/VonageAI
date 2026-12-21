@@ -324,3 +324,16 @@ def test_router_rules_a_design_keeps_as_text():
     assert [d for d in report["differences"] if d.applet == "R"] == [
         "'R' has the same rules in another order, which matters for a call that matches two of them: "
         "'Team = A' is before 'Group = B' in the source and after it in the target"]
+
+
+def test_uploaded_audio_with_another_label_but_the_same_content_is_a_note():
+    def doc(label, content):
+        return {"plan": {}, "applets": [{"name": "A", "kind": "Announcer", "type": "DataAnnouncer", "settings": {}, "next": {},
+                                         "media": [{"property": "AnnouncementMedia", "name": label, "sha256": content}]}]}
+
+    report = compare_docs(doc("SSML30", "x"), doc("Text20", "x"))
+    assert report["differences"] == [] and any("the same audio" in n for n in report["notes"])
+    report = compare_docs(doc("SSML30", "x"), doc("Text20", "y"))
+    assert len(report["differences"]) == 1 and "different content" in report["differences"][0]
+    # Without the content of both, only the label is left to compare.
+    assert len(compare_docs(doc("SSML30", "x"), doc("Text20", None))["differences"]) == 1

@@ -9,12 +9,13 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from PySide6.QtCore import QAbstractItemModel, QModelIndex, QRect, Qt
-from PySide6.QtGui import QPainter, QPalette
-from PySide6.QtWidgets import QAbstractItemView, QStyledItemDelegate, QStyleOptionViewItem, QTreeView, QWidget
+from PySide6.QtCore import QAbstractItemModel, QModelIndex, QPoint, QRect, Qt, QTimer
+from PySide6.QtGui import QMouseEvent, QPainter, QPaintEvent, QPalette
+from PySide6.QtWidgets import (QAbstractItemView, QStyle, QStyledItemDelegate, QStyleOption, QStyleOptionViewItem,
+                               QTreeView, QWidget)
 
 from vccflow.ui import texts, theme
-from vccflow.ui.rows import APPLET, CONTAINER, PLAN, Row, State, Workspace
+from vccflow.ui.rows import APPLET, CONTAINER, FOLDER, PLAN, Row, State, Workspace
 
 
 def date_text(iso: str | None) -> str:
@@ -83,6 +84,8 @@ class PairModel(QAbstractItemModel):
         if row.kind == PLAN:
             data = s.plans.get(row.items[side].id)
             return data is None or data.listing is None or bool(data.listing)
+        if row.kind == FOLDER:
+            return True
         return False
 
     def there(self, row: Row, side: int) -> bool:
@@ -143,6 +146,16 @@ class PairModel(QAbstractItemModel):
             return texts.DIFFERENT_INSIDE
         return texts.STATES[row.state.value]
 
+    def path(self, row: Row, side: int) -> str:
+        """Where the row is: "Interaction Plans / FR Hotline Voice / Announcer Emergency"."""
+        parts = []
+        while row is not None and row is not self.ws.root:
+            it = row.items[side] or row.items[1 - side]
+            parts.insert(0, texts.CONTAINERS[row.container] if row.kind == CONTAINER
+                         else it.label or it.name or texts.NO_NAME)
+            row = row.parent
+        return " / ".join(parts)
+
     def text(self, row: Row, side: int) -> str:
         s, item = self.ws.sides[side], row.items[side]
         if row.kind == CONTAINER:
@@ -152,7 +165,7 @@ class PairModel(QAbstractItemModel):
             if (side, key) in self.reading:
                 return f"{title}   {texts.READING}"
             return f"{title} ({len(s.lists[key])})" if key in s.lists else title
-        name = item.name or texts.NO_NAME
+        name = item.label or item.name or texts.NO_NAME
         hint = item.hint
         if row.kind == PLAN:
             if (side, item.id) in self.reading:
@@ -176,6 +189,64 @@ class RowDelegate(QStyledItemDelegate):
             option.palette.setColor(QPalette.ColorRole.HighlightedText, brush)
 
 
+class Pinned(QWidget):
+    """The parents of the first row in view, kept at the top while their children scroll (user, 2026-12-21).
+    A click selects the parent and goes to it; on its arrow, it closes it."""
+
+    def __init__(self, tree: "PanelTree"):
+        super().__init__(tree)  # not the viewport, whose children move when it scrolls
+        self.tree = tree
+        self.rows: list[Row] = []
+        self.hide()
+
+    def show_rows(self, rows: list[Row]) -> None:
+        self.rows = rows
+        area = self.tree.viewport().geometry()
+        self.setGeometry(area.x(), area.y(), area.width(), len(rows) * self.tree.row_height())
+        self.setVisible(bool(rows))
+        self.raise_()
+        self.update()
+
+    def _index(self, row: Row) -> QModelIndex:
+        return self.tree.model().index_of(row, self.tree.side)
+
+    def paintEvent(self, _event: QPaintEvent) -> None:
+        painter, tree, h = QPainter(self), self.tree, self.tree.row_height()
+        painter.fillRect(self.rect(), theme.pinned())
+        icon = tree.style().pixelMetric(QStyle.PixelMetric.PM_SmallIconSize)
+        for n, row in enumerate(self.rows):
+            index = self._index(row)
+            line = QRect(0, n * h, self.width(), h)
+            if tree.selectionModel().isSelected(index):
+                painter.fillRect(line, theme.selection())
+            if not (text := index.data()):
+                continue
+            x = tree.visualRect(index).x()
+            option = QStyleOption()
+            option.initFrom(self)
+            option.rect = QRect(x - tree.indentation(), line.y(), tree.indentation(), h)
+            option.state |= QStyle.StateFlag.State_Children | QStyle.StateFlag.State_Open
+            tree.style().drawPrimitive(QStyle.PrimitiveElement.PE_IndicatorBranch, option, painter, self)
+            theme.icon(row.state).paint(painter, QRect(x + 3, line.y(), icon, h))
+            area = line.adjusted(x + icon + 9, 0, -4, 0)
+            painter.setPen(theme.colour(row.state))
+            painter.drawText(area, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                             painter.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, area.width()))
+        painter.setPen(self.palette().color(QPalette.ColorRole.Mid))
+        painter.drawLine(0, self.height() - 1, self.width(), self.height() - 1)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        n = int(event.position().y()) // self.tree.row_height()
+        if not 0 <= n < len(self.rows):
+            return
+        index = self._index(self.rows[n])
+        x = self.tree.visualRect(index).x()
+        self.tree.setCurrentIndex(index)
+        if x - self.tree.indentation() <= event.position().x() < x:
+            self.tree.collapse(index.siblingAtColumn(0))
+        self.tree.scrollTo(index, QAbstractItemView.ScrollHint.PositionAtTop)
+
+
 class PanelTree(QTreeView):
     def __init__(self, model: PairModel, side: int, parent: QWidget | None = None):
         super().__init__(parent)
@@ -191,13 +262,57 @@ class PanelTree(QTreeView):
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         # One panel with a horizontal scroll bar would be shorter than the other; long names end in "…".
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setAlternatingRowColors(True)
+        self.pinned = Pinned(self)
+        self.verticalScrollBar().valueChanged.connect(lambda _: self.pin())
         self.use_theme()
 
     def use_theme(self) -> None:
-        palette = QPalette()
-        for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive):
-            palette.setColor(group, QPalette.ColorRole.Highlight, theme.selection())
-        self.setPalette(palette)
+        self.setPalette(theme.with_stripes())
+
+    # --- parents at the top ---
+
+    def row_height(self) -> int:
+        return max(self.rowHeight(self.model().index(0, 0)), 1)
+
+    def parents_above(self) -> list[Row]:
+        """The open rows scrolled out of view whose children are the first ones in view, the outermost first."""
+        model: PairModel = self.model()
+        found: list[Row] = []
+        height = self.row_height()
+        while True:
+            y = len(found) * height
+            row = model.row_at(index) if (index := self.indexAt(QPoint(0, y))).isValid() else None
+            chain = []
+            while row is not None and row is not model.ws.root:
+                if chain or (row.expanded and row.children):
+                    chain.insert(0, row)
+                row = row.parent
+            # The row under the pinned ones belongs to another parent: what is pinned is all there is.
+            if len(chain) <= len(found) or chain[:len(found)] != found:
+                return found
+            if self.visualRect(model.index_of(chain[len(found)], self.side)).top() >= y:
+                return found
+            found.append(chain[len(found)])
+
+    def pin(self) -> None:
+        self.pinned.show_rows(self.parents_above())
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        super().paintEvent(event)
+        # Rows were added, removed, opened or closed, or a pinned one has another text or colour.
+        if self.pinned.rows or self.verticalScrollBar().value():
+            if self.parents_above() != self.pinned.rows or self.pinned.width() != self.viewport().width():
+                QTimer.singleShot(0, self.pin)
+
+    def scrollTo(self, index: QModelIndex, hint: Any = QAbstractItemView.ScrollHint.EnsureVisible) -> None:
+        """Not under the pinned parents, where the row would be hidden."""
+        super().scrollTo(index, hint)
+        for _ in range(4):  # another scroll position may pin other parents
+            hidden = len(self.parents_above()) * self.row_height() - self.visualRect(index).top()
+            if hidden <= 0:
+                return
+            self.verticalScrollBar().setValue(self.verticalScrollBar().value() - hidden)
 
     def drawBranches(self, painter: QPainter, rect: QRect, index: QModelIndex) -> None:
         model: PairModel = self.model()

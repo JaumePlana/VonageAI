@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from vccflow import export
 from vccflow.ui import inventory, settings, texts
 from vccflow.ui.inventory import CONTAINERS, Item, PlanData
 from vccflow.ui.rows import State, Workspace, pair
@@ -162,17 +163,63 @@ def test_a_plan_only_in_one_account_has_applets_only_there():
     assert plan.state == plan.children[0].state == State.ONE_SIDE
 
 
-def test_rules_line_up_by_condition():
-    def router(*rules):
-        return {"type": "DataRouter", "settings": {"RoutingRules": [
-            {"LeftHandDataSource": "Team", "OperatorType": "equals", "RightHandFixedValue": v} for v, _ in rules]},
-            "next": {f"RoutingRules.{i}": to for i, (_, to) in enumerate(rules)}}
+def router(*rules):
+    return {"type": export.DATA_ROUTER, "settings": {"RoutingRules": [
+        {"LeftHandDataSource": "Team", "OperatorType": "equals", "RightHandFixedValue": v} for v, _ in rules]},
+        "next": {"DefaultApplet": "End", **{f"RoutingRules.{i}": to for i, (_, to) in enumerate(rules)}}}
 
-    from vccflow import export
-    a, b = router(("DE", "X"), ("FR", "Y")), router(("FR", "Y"))
-    a["type"] = b["type"] = export.DATA_ROUTER
-    assert settings.side_by_side(settings.flatten(a), settings.flatten(b)) == [
-        ("Rule: Team equals DE", "→ X", ""), ("Rule: Team equals FR", "→ Y", "→ Y")]
+
+def test_rules_keep_the_left_order_and_show_their_number():
+    left, right = router(("FR", "Y"), ("DE", "X")), router(("AT", "Z"), ("DE", "X"), ("FR", "Y"))
+    assert settings.applet_rows(left, right) == [
+        ("Rule: Team equals AT", "", "→ Z (rule 1 here)", True),
+        ("Rule 1: Team equals FR", "→ Y", "→ Y (rule 3 here)", False),
+        ("Rule 2: Team equals DE", "→ X", "→ X", False),
+        ("→ DefaultApplet", "→ End".removeprefix("→ "), "End", False)]
+    assert settings.applet_rows(None, right)[0][0] == "Rule 1: Team equals AT"  # only there: its own numbers
+
+
+def test_settings_are_sorted_alphabetically():
+    keys = ["Group 10", "beta", "Group 2", "Alpha", "Tuesday", "Monday"]
+    assert sorted(keys, key=settings.alphabetical) == ["Alpha", "beta", "Group 2", "Group 10", "Monday", "Tuesday"]
+    rows = settings.applet_rows({"settings": {"b": 1, "C": 2}}, {"settings": {"a": 3}})
+    assert [r[0] for r in rows] == ["a", "b", "C"]
+
+
+def test_the_first_level_is_sorted():
+    titles = [texts.CONTAINERS[r.container] for r in Workspace().root.children]
+    assert titles == sorted(titles, key=str.lower) and len(titles) == len(CONTAINERS)
+
+
+def test_uploaded_audio_is_compared_by_content_not_by_its_label():
+    def announcer(label, content):
+        listed, read = applet("A", kind="Announcer")
+        read["entry"]["media"] = [{"property": "AnnouncementMedia", "name": label, "sha256": content * 64}]
+        return plan_data((listed, read))
+
+    ws, row = plans(announcer("SSML30", "a"), announcer("output3 (1)", "a"))
+    a = row.children[0].children[0]
+    assert a.state == State.EQUAL and "the same audio" in a.notes[0] and not ws.details(a)[0][3]
+    ws, row = plans(announcer("SSML30", "a"), announcer("SSML30", "b"))
+    a = row.children[0].children[0]
+    assert a.state == State.DIFFERENT and ws.details(a)[0][3]
+
+
+def test_audio_files_in_their_folders():
+    def f(path, size=1):
+        return Item(path, label=path.split("/")[-1], data={texts.F_SIZE: size})
+
+    ws = workspace(audio=([f("BE/FR/Menu.wav"), f("Top.wav"), f("BE/A.wav")],
+                          [f("be/FR/Menu.wav", 2), f("Top.wav"), f("BE/A.wav"), f("NL/B.wav")]))
+    audio = show(ws, "audio")
+    assert [(r.kind, (r.items[0] or r.items[1]).name) for r in audio.children] == [
+        ("folder", "BE"), ("folder", "NL"), ("item", "Top.wav")]
+    be, nl, top = audio.children
+    assert [(r.items[0].label or r.items[0].name, r.state) for r in be.children] == [
+        ("FR", State.DIFFERENT), ("A.wav", State.EQUAL)]
+    assert (be.state, nl.state, top.state) == (State.DIFFERENT, State.ONE_SIDE, State.EQUAL)
+    be.children[0].expanded = True  # stays open when the list is read again
+    assert [r.expanded for r in ws.item_rows("audio")[0].children] == [True, False]
 
 
 # --- reading an account ---

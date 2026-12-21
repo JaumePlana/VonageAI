@@ -2,13 +2,15 @@
 
 Goals and background: [CONTEXT.md](CONTEXT.md). Setup and usage: [README.md](README.md).
 
-## Resume here (2026-12-21; UI version 1 built, committed and pushed)
+## Resume here (2026-12-21; UI version 1 with the user's first improvements, committed and pushed)
 
 **2026-12-21: desktop app `vccflow ui`, version 1: tree view, read-only** (user): two accounts side by side like FileZilla / WinSCP / Beyond Compare. Usage in README ("Desktop app").
 - Decided with the user: Python + Qt (PySide6-Essentials, optional extra `ui`), English with every text in `ui/texts.py` for a later translation; black/white = the same, purple = one account only, red = different, grey = not compared yet; pairing by name (destinations, callback numbers too), groups as an import matches them: ID and name, then name, then ID (ID first paired 38 unrelated Viessmann groups); writes only with confirmation and never where `allow_portal_writes` is off (Visio and UAT sheets need no confirmation).
 - Code in `src/vccflow/ui/`: `inventory.py` (reads an account), `settings.py` (secrets replaced by a keyed hash, key in `.sessions/ui-cache.key`; settings as rows), `rows.py` (pairing, states; applets through `compare.compare_docs`), all without Qt; `worker.py` (one thread per account, priorities), `model.py`, `theme.py`, `window.py`. Shared with the command line: `export.read_applet`, `portal_login.login_and_check`.
-- Checked: applets marked as `compare-exports` does on 6 pairs of saved plans; plans, mappings, skills and groups read live from both Viessmann accounts with the API credentials. **Not checked live** (portal logins expired): login from the app, destinations, data sources, custom configurations, applets; for Viessmann also schedules, callback numbers, audio library.
-- Next: the user tries it with real logins. Version 2: toolbar and context menu (copy, import, rename, delete with confirmation; Visio, UAT sheets). Version 3: the remaining commands, data source usage, the .exe for colleagues (needs a per-user place for accounts, secrets, logins and exports, which are relative to the project folder now). A Mac app must be built on a Mac.
+- Checked: applets marked as `compare-exports` does on 6 pairs of saved plans; plans, mappings, skills and groups read live from both Viessmann accounts with the API credentials.
+- The user tried it live the same day (login, lists, plans, themes: fine) and asked for: first level and settings sorted alphabetically, Data Router rules by number with the left one's order, Audio Library as folders, the full path in the details title, rows in alternating colours, pinned parents while scrolling. All done.
+- `compare.py`: uploaded audio with the same content (SHA-256) but another label ("SSML30" / "output3 (1)") is now a note, not a difference; it marked 4 Viessmann Announcers wrongly. Different content is always reported as such, with both labels.
+- Next: Version 2: toolbar and context menu (copy, import, rename, delete with confirmation; Visio, UAT sheets). Version 3: the remaining commands, data source usage, the .exe for colleagues (needs a per-user place for accounts, secrets, logins and exports, which are relative to the project folder now). A Mac app must be built on a Mac.
 
 ## Earlier: 2026-12-19
 

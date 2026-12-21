@@ -8,12 +8,13 @@ from __future__ import annotations
 import itertools
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Iterator
 
 from vccflow import compare
 from vccflow.importer import AUX_SDS
 from vccflow.names import same_name
 from vccflow.ui import settings, texts
-from vccflow.ui.inventory import CONTAINERS, PLANS, Container, Item, PlanData, applet_key
+from vccflow.ui.inventory import AUDIO, CONTAINERS, PLANS, Container, Item, PlanData, applet_key
 
 
 class State(Enum):
@@ -24,7 +25,7 @@ class State(Enum):
     UNKNOWN = "unknown"      # in both, not compared yet
 
 
-ROOT, CONTAINER, ITEM, PLAN, APPLET = "root", "container", "item", "plan", "applet"
+ROOT, CONTAINER, ITEM, PLAN, APPLET, FOLDER = "root", "container", "item", "plan", "applet", "folder"
 _ids = itertools.count(1)
 
 
@@ -45,6 +46,12 @@ class Row:
     @property
     def both(self) -> bool:
         return self.items[0] is not None and self.items[1] is not None
+
+    def below(self) -> Iterator["Row"]:
+        """Every row under this one."""
+        for c in self.children:
+            yield c
+            yield from c.below()
 
     def adopt(self, children: list["Row"]) -> None:
         self.children = children
@@ -102,6 +109,30 @@ def pair_applets(left: list[dict], right: list[dict]) -> list[list[Item | None]]
     return sorted(([xs.get(n), ys.get(n)] for n in xs.keys() | ys.keys()), key=_order)
 
 
+def folders(files: list[Row]) -> list[Row]:
+    """The audio files as a tree of their folders (user, 2026-12-21); in each, its folders first."""
+    top = Row(FOLDER, [None, None])
+    made: dict[tuple[str, ...], Row] = {(): top}
+    inside: dict[int, list[Row]] = {top.id: []}
+    for f in files:
+        above = top
+        parts = (f.items[0] or f.items[1]).name.split("/")[:-1]
+        for n in range(1, len(parts) + 1):
+            key = tuple(p.lower() for p in parts[:n])  # as the files are paired: letter case is no difference
+            if key not in made:
+                made[key] = Row(FOLDER, [None, None], container=f.container)
+                inside[made[key].id] = []
+                inside[above.id].append(made[key])
+            above = made[key]
+            for i, it in enumerate(f.items):
+                if it and above.items[i] is None:
+                    above.items[i] = Item(it.name.split("/")[n - 1], "folder:" + "/".join(key))
+        inside[above.id].append(f)
+    for row in made.values():
+        row.adopt(sorted(inside[row.id], key=lambda r: (r.kind != FOLDER, _order(r.items))))
+    return top.children
+
+
 def _same(key: str, a, b) -> bool:
     if key == texts.F_INITIAL_APPLET and a and b and same_name(a, b):
         return True
@@ -116,7 +147,8 @@ class Workspace:
     def __init__(self) -> None:
         self.sides = [Side(), Side()]
         self.root = Row(ROOT, [None, None])
-        self.root.adopt([Row(CONTAINER, [Item(c.key), Item(c.key)], container=c.key) for c in CONTAINERS])
+        self.root.adopt([Row(CONTAINER, [Item(c.key), Item(c.key)], container=c.key)
+                         for c in sorted(CONTAINERS, key=lambda c: texts.CONTAINERS[c.key].lower())])
         self._defs = {c.key: c for c in CONTAINERS}
 
     def container(self, key: str) -> Row:
@@ -129,17 +161,21 @@ class Workspace:
     # --- rows ---
 
     def item_rows(self, key: str) -> list[Row]:
-        """New rows for a container, with their states. A plan that was expanded stays so."""
-        old: dict[tuple[int, str], bool] = {(i, it.id): r.expanded for r in self.container(key).children
-                                            for i, it in enumerate(r.items) if it} if key == PLANS else {}
+        """New rows for a container, with their states. A plan or folder that was expanded stays so."""
+        old = {(i, it.id) for r in self.container(key).below() if r.expanded for i, it in enumerate(r.items) if it}
         rows = []
         for items in pair(self._defs[key], *(s.lists.get(key, []) for s in self.sides)):
             row = Row(PLAN if key == PLANS else ITEM, items, container=key)
             if key == PLANS:
-                row.expanded = any(old.get((i, it.id)) for i, it in enumerate(items) if it)
+                row.expanded = any((i, it.id) in old for i, it in enumerate(items) if it)
                 row.adopt(self.applet_rows(row))
-            self.evaluate(row)
             rows.append(row)
+        if key == AUDIO:
+            rows = folders(rows)
+            for folder in (x for r in rows for x in (r, *r.below()) if x.kind == FOLDER):
+                folder.expanded = any((i, it.id) in old for i, it in enumerate(folder.items) if it)
+        for row in rows:
+            self.evaluate(row)
         return rows
 
     def listed(self, plan: Row) -> bool:
@@ -180,6 +216,8 @@ class Workspace:
             row.state = self._rollup(row)
         elif not row.both:
             row.state = State.ONE_SIDE
+        elif row.kind == FOLDER:
+            row.state = self._rollup(row)
         elif row.kind == APPLET:
             self._applet(row)
         else:
@@ -227,8 +265,7 @@ class Workspace:
         if row.kind == APPLET:
             entries = [self.entry(row, i) for i in (0, 1)]
             mark = row.state == State.DIFFERENT and all(entries)
-            return [(k, x, y, mark and compare._norm(x) != compare._norm(y))
-                    for k, x, y in settings.side_by_side(*map(settings.flatten, entries))]
+            return [(k, x, y, mark and differ) for k, x, y, differ in settings.applet_rows(*entries)]
         if row.kind not in (ITEM, PLAN):
             return []
         out = []
@@ -238,4 +275,4 @@ class Workspace:
                 x, y = settings.shown(a.get(k)), settings.shown(b.get(k))
                 if x or y:
                     out.append((k, x, y, part == "data" and k in row.differences))
-        return out
+        return sorted(out, key=lambda r: settings.alphabetical(r[0]))

@@ -29,7 +29,7 @@ pip install -e ".[ui]"    # once: adds PySide6 (Qt), needed only by the app
 vccflow ui
 ```
 
-Two accounts side by side, read-only on VCC: destinations, mappings, Interaction Plans with their applets, skills, groups, data sources, callback numbers, schedules, audio library and custom configurations. Choose an account in each panel; if its portal login has expired, the app offers to log in. Opening, selecting and scrolling happen in both panels; the settings of the selected item are shown below the tree.
+Two accounts side by side, read-only on VCC: destinations, mappings, Interaction Plans with their applets, skills, groups, data sources, callback numbers, schedules, audio library and custom configurations. Choose an account in each panel; if its portal login has expired, the app offers to log in. Opening, selecting and scrolling happen in both panels; the settings of the selected item are shown below the tree. The parents of the first rows in view stay pinned at the top while you scroll: click one to go to it, or its arrow to close it.
 
 | Symbol | Colour (light / dark theme) | Meaning |
 |---|---|---|
@@ -38,7 +38,8 @@ Two accounts side by side, read-only on VCC: destinations, mappings, Interaction
 | ≠ | red | different, or something inside it is |
 | ? | grey | in both, not compared yet |
 
-- Items pair by name; groups by ID and name together, then by name, then by ID (as an import does); destinations by channel and name. Applets compare as in `compare-plans`.
+- Items pair by name; groups by ID and name together, then by name, then by ID (as an import does); destinations by channel and name. Applets compare as in `compare-plans`; uploaded audio by its content, whatever label VCC gave it.
+- Settings are sorted alphabetically (weekdays as in the week). A Data Router's rules come first, numbered and in the left account's order; `(rule 3 here)` is the rule's number on the right where it is another one.
 - Lists are read when you open them, a plan's settings when you open the plan (about 10 s per plan and account). *Compare > Compare everything* reads all of it; *Esc* stops. *F5* reads the selected item again.
 - Settings read are kept in `exports/<account>/ui-cache/` (private, git-ignored) and used the next time: the plan's line says when they were read. Values that may hold a password are never shown or saved, only whether they differ.
 - *View > Theme*: follow the system, light or dark.

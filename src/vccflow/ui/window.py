@@ -67,12 +67,15 @@ class Details(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self.title = QLabel(texts.DETAILS_EMPTY)
+        self.title.setWordWrap(True)
         self.title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.findings = QTextBrowser()
         self.table = QTableWidget(0, 3)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().hide()
         self.table.setWordWrap(True)
+        self.table.setAlternatingRowColors(True)
+        self.table.setPalette(theme.with_stripes())
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         box = QVBoxLayout(self)
@@ -177,6 +180,9 @@ class MainWindow(QMainWindow):
         a, b = (p.tree for p in self.panels)
         b.setSelectionModel(a.selectionModel())
         a.selectionModel().currentRowChanged.connect(lambda *_: self.selected())
+        for tree in (a, b):  # a pinned parent is drawn apart from the rows
+            a.selectionModel().selectionChanged.connect(lambda *_, t=tree: t.pinned.update())
+            self.model.dataChanged.connect(lambda *_, t=tree: t.pinned.update())
         for this, other in ((a, b), (b, a)):
             this.expanded.connect(lambda i, o=other: self._opened(i, o, True))
             this.collapsed.connect(lambda i, o=other: self._opened(i, o, False))
@@ -196,6 +202,7 @@ class MainWindow(QMainWindow):
         if event.type() in (QEvent.Type.PaletteChange, QEvent.Type.ApplicationPaletteChange) and hasattr(self, "legend"):
             for p in self.panels:
                 p.tree.use_theme()
+            self.details.table.setPalette(theme.with_stripes())
             self._legend()
             self.model.all_changed()
             self.selected(read=False)
@@ -400,7 +407,7 @@ class MainWindow(QMainWindow):
         self._reselect(chosen, plan)
 
     def _reopen(self, row: Row) -> None:
-        for r in [row, *row.children]:
+        for r in [row, *row.below()]:
             if r.expanded and r.children:
                 for p in self.panels:
                     # Off and on: a row opened while it had no children yet would stay closed.
@@ -420,8 +427,7 @@ class MainWindow(QMainWindow):
         def same(r: Row) -> bool:
             return r.kind == chosen.kind and any(a and b and (a.id, a.name) == (b.id, b.name)
                                                  for a, b in zip(r.items, chosen.items))
-        rows = [x for r in under.children for x in (r, *r.children)]
-        if row := next((r for r in rows if same(r)), None):
+        if row := next((r for r in under.below() if same(r)), None):
             self.panels[0].tree.setCurrentIndex(self.model.index_of(row))
 
     def _opened(self, index: Any, other: PanelTree, open_: bool) -> None:
@@ -451,7 +457,8 @@ class MainWindow(QMainWindow):
         if read and row.kind == APPLET:
             self._need_applet(row, SELECTED)
         side = 0 if self.model.there(row, 0) else 1
-        title = f"<b>{html.escape(self.model.text(row, side))}</b> — {html.escape(self.model.state_text(row))}"
+        kind = f" ({html.escape(row.items[side].hint)})" if row.kind == APPLET else ""
+        title = f"<b>{html.escape(self.model.path(row, side))}</b>{kind} — {html.escape(self.model.state_text(row))}"
         rows = self.ws.details(row)
         if row.kind == APPLET and any(it and self.ws.entry(row, i) is None and self._reading_applet(row, i)
                                       for i, it in enumerate(row.items)):

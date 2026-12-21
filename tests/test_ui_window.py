@@ -10,8 +10,9 @@ import pytest
 pytest.importorskip("PySide6")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QSettings  # noqa: E402
+from PySide6.QtCore import QPoint, QSettings, Qt  # noqa: E402
 from PySide6.QtGui import QColor  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from vccflow.portal import SessionExpired  # noqa: E402
@@ -177,6 +178,41 @@ def test_opening_a_plan_compares_its_applets(app, window):
     assert window.details.table.item(0, 1).foreground().color() == theme.colour(State.DIFFERENT)
     # Saved for the next time, for both accounts.
     assert len(list(inventory.EXPORTS.glob("*/ui-cache/*.json"))) == 2
+
+
+def test_parents_stay_at_the_top_while_their_children_scroll(app, window, monkeypatch):
+    many = {f"A{i:03}": "1" for i in range(100)}
+    monkeypatch.setattr(FakeAccount, "PLANS", {"acme-test": {"FR": many, "GR": many}, "acme-prod": {"FR": many}})
+    connect(app, window)
+    plans = window.ws.container("plans")
+    open_(app, window, plans)
+    fr, gr = child(plans, "FR"), child(plans, "GR")
+    open_(app, window, fr)
+    left, right = (p.tree for p in window.panels)
+    h = left.row_height()
+
+    def at(row):  # scroll so that this row is the first one in the panel
+        bar = left.verticalScrollBar()
+        bar.setValue(bar.value() + left.visualRect(window.model.index_of(row)).top())
+        app.processEvents()
+        assert left.pinned.rows == right.pinned.rows  # also where the right account has no such row
+        return left.pinned.rows
+
+    assert left.pinned.rows == []
+    assert at(fr.children[50]) == [plans, fr]
+    assert left.pinned.isVisible() and left.pinned.height() == 2 * h
+    # Selecting a row further up shows it under the pinned ones, not behind them.
+    left.setCurrentIndex(window.model.index_of(fr.children[30]))
+    app.processEvents()
+    assert left.visualRect(window.model.index_of(fr.children[30])).top() >= 2 * h
+    open_(app, window, gr)
+    assert at(gr.children[50]) == [plans, gr]
+    assert "Interaction Plans / FR / A030" in window.details.title.text()
+    # A click on the arrow of a pinned parent closes it.
+    x = left.visualRect(window.model.index_of(gr)).x() - 5
+    QTest.mouseClick(left.pinned, Qt.MouseButton.LeftButton, pos=QPoint(x, h + 3))
+    app.processEvents()
+    assert not gr.expanded and not right.isExpanded(window.model.index_of(gr)) and window.current() is gr
 
 
 def test_compare_everything_and_read_again(app, window):

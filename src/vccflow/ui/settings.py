@@ -18,6 +18,9 @@ NAMES = re.compile(r"^(key|name|label|metabasekey|crmfield|.*datasource(name)?)$
 VALUES = re.compile(r"value$", re.I)
 KEY_FILE = "ui-cache.key"
 MAX_SHOWN = 4000
+RULE = "Rule: "
+CHECKSUM = " (checksum "  # of an audio file's content: what is compared, not the name
+WEEK = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
 
 def hash_key() -> bytes:
@@ -100,9 +103,9 @@ def _put(out: dict[str, str], name: str, text: str) -> None:
     out[key] = text
 
 
-def flatten(entry: dict | None) -> dict[str, str]:
+def flatten(entry: dict | None, rules_at: dict[str, int] | None = None) -> dict[str, str]:
     """An applet as {setting: text}. Rules, skills and groups are named by what they are, not by their position,
-    so that the two sides line up the way compare.py compares them."""
+    so that the two sides line up the way compare.py compares them. rules_at gets the number of each rule."""
     if not entry:
         return {}
     out: dict[str, str] = {}
@@ -114,7 +117,9 @@ def flatten(entry: dict | None) -> dict[str, str]:
         if all(isinstance(r, dict) for r in rules):
             settings.pop("RoutingRules", None)
             for i, r in enumerate(rules):
-                _put(out, f"Rule: {compare._rule_text(r)}", f"→ {nxt.pop(f'RoutingRules.{i}', '') or '(no applet)'}")
+                _put(out, f"{RULE}{compare._rule_text(r)}", f"→ {nxt.pop(f'RoutingRules.{i}', '') or '(no applet)'}")
+                if rules_at is not None:
+                    rules_at[list(out)[-1]] = i + 1
     if kind == export.SKILL_TAGGER:
         for key, what in compare.SKILL_LISTS.items():
             for s in settings.pop(key, None) or []:
@@ -129,7 +134,42 @@ def flatten(entry: dict | None) -> dict[str, str]:
     for k, v in nxt.items():
         _put(out, f"→ {k}", str(v))
     for m in entry.get("media") or []:
-        _put(out, f"Audio: {m['property']}", f"{m.get('name') or 'audio file'} (content {str(m.get('sha256'))[:8]})")
+        checksum = f"{CHECKSUM}{m['sha256'][:8]})" if m.get("sha256") else ""
+        _put(out, f"Audio: {m['property']}", f"{m.get('name') or 'audio file'}{checksum}")
+    return out
+
+
+def alphabetical(name: str) -> tuple:
+    """Sort key: letter case ignored, numbers by value ("Group 2" before "Group 10"), weekdays as in the week."""
+    low = name.lower()
+    if low in WEEK:
+        return [(1, 0, WEEK[0])], WEEK.index(low)
+    return [(0, int(p), "") if p.isdecimal() else (1, 0, p) for p in re.split(r"(\d+)", low) if p], 0
+
+
+def _differ(x: str, y: str) -> bool:
+    if CHECKSUM in x and CHECKSUM in y:
+        x, y = (v.rsplit(CHECKSUM, 1)[1] for v in (x, y))
+    return compare._norm(x) != compare._norm(y)
+
+
+def applet_rows(left: dict | None, right: dict | None) -> list[tuple[str, str, str, bool]]:
+    """(setting, left, right, whether they differ), alphabetically; a Data Router's rules come first, in the
+    left one's order and with their number (user, 2026-12-21). A number that is another one on the right is
+    said there: one rule more moves all the next ones, which is no difference by itself."""
+    at_left, at_right = {}, {}
+    a, b = flatten(left, at_left), flatten(right, at_right)
+    rules = side_by_side({k: a[k] for k in at_left}, {k: b[k] for k in at_right})
+    out = []
+    for k, x, y in rules:
+        n, m = at_left.get(k), at_right.get(k)
+        number = n or (m if left is None else None)
+        label = f"Rule {number}: {k.removeprefix(RULE)}" if number else k
+        out.append((label, x, f"{y} (rule {m} here)" if m and m != number else y, _differ(x, y)))
+    rest = {k for k in (*a, *b) if k not in at_left and k not in at_right}
+    for k in sorted(rest, key=alphabetical):
+        x, y = a.get(k, ""), b.get(k, "")
+        out.append((k, x, y, _differ(x, y)))
     return out
 
 

@@ -22,6 +22,8 @@ COLOURS = {
 # The same information without the colour.
 SYMBOLS = {State.EQUAL: "=", State.ONE_SIDE: "+", State.DIFFERENT: "≠", State.UNKNOWN: "?"}
 SELECTION = ("#CFE4FA", "#2F4B66")
+STRIPE = ("#EEF3F8", "#363C43")  # every second row
+PINNED = ("#DDE6EF", "#3E4751")  # the parents kept at the top of a tree
 MARKED = ("#FDE7E7", "#4A2A2A")  # background of a setting that differs
 
 
@@ -41,6 +43,23 @@ def colour(state: State) -> QColor:
 
 def selection() -> QColor:
     return QColor(SELECTION[is_dark()])
+
+
+def stripe() -> QColor:
+    return QColor(STRIPE[is_dark()])
+
+
+def pinned() -> QColor:
+    return QColor(PINNED[is_dark()])
+
+
+def with_stripes() -> QPalette:
+    """The palette of a view with rows in two colours."""
+    palette = QPalette()
+    for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive):
+        palette.setColor(group, QPalette.ColorRole.AlternateBase, stripe())
+        palette.setColor(group, QPalette.ColorRole.Highlight, selection())
+    return palette
 
 
 def marked() -> QColor:
