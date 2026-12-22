@@ -408,3 +408,27 @@ def test_skills_client_pages_uses_version_4_and_refuses_a_name_in_other_case():
     session.request.side_effect = [response({"skills": [{"skillId": "1", "skillName": "DE"}], "meta": {"pageCount": 1}})]
     with pytest.raises(SkillsError, match="'DE' already exists"):
         client.create("de")
+
+
+def test_report_lists_the_skills_to_create_and_a_skipped_one_leaves_its_tagger_unsaved(tmp_path, monkeypatch):
+    write_doc(tmp_path, exported())
+    portal, skills, report = FakePortal(None), FakeSkills(["chat"]), {}
+    import_plan(portal, tmp_path, PLAN_ID, "Scratch", dry_run=True, log=lambda _: None, skills=skills, report=report)
+    assert report["skills"] == [{"key": "External", "name": "External", "used_by": ["ST Sample"]}]
+    assert report["applets"] and report["problems"] == [] and report["initial"] == "ST Sample"
+    monkeypatch.setattr("vccflow.importer.export.export_plan", lambda *a, **k: {"plan": {"initialApplet": "ST Sample"},
+                                                                                  "applets": []})
+    logs = []
+    import_plan(portal, tmp_path, PLAN_ID, "Scratch", log=logs.append, skills=skills, skip={"skills": {"External"}})
+    assert skills.created == []
+    assert not any(w[0] == "save-st" for w in portal.writes) and ("create", "ST Sample", "SkillTagger") in portal.writes
+    assert any("'ST Sample' is created empty and not saved: the skill 'External' is not created" in m for m in logs)
+
+
+def test_a_dry_run_into_a_plan_not_created_yet_checks_the_account(tmp_path):
+    write_doc(tmp_path, exported())
+    portal, skills, report = FakePortal(None), FakeSkills(["chat"]), {}
+    import_plan(portal, tmp_path, None, "New one", dry_run=True, log=lambda _: None, skills=skills, report=report)
+    assert report["target_applets"] == [] and [s["name"] for s in report["skills"]] == ["External"]
+    with pytest.raises(PortalError, match="does not exist"):
+        import_plan(portal, tmp_path, None, "New one", log=lambda _: None, skills=skills)

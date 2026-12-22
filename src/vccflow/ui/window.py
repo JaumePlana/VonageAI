@@ -14,10 +14,11 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QHBox
                                QMenu, QMessageBox, QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTextBrowser,
                                QVBoxLayout, QWidget)
 
-from vccflow.config import load_accounts_file
+from vccflow.config import load_account, load_accounts_file
 from vccflow.portal import SessionExpired
 from vccflow.ui import inventory, texts, theme
 from vccflow.ui.connection import NewConnection
+from vccflow.ui.copy_wizard import CopyWizard
 from vccflow.ui.inventory import PLANS
 from vccflow.ui.model import PairModel, PanelTree
 from vccflow.ui.rows import APPLET, CONTAINER, ITEM, PLAN, PROPERTY_LISTS, USAGE, Row, Side, State, Workspace
@@ -218,6 +219,10 @@ class MainWindow(QMainWindow):
         self.everything = False  # "Compare everything" is under way
         self.usage = False  # "Read all plans" is under way
         self.last_side = 0  # the panel used last
+        # Hooks, replaced by the tests: a menu shown at a place, a dialog run.
+        self.show_menu: Callable[[QMenu, Any], Any] = lambda menu, at: menu.exec(at)
+        self.run_dialog: Callable[[Any], Any] = lambda dialog: dialog.exec()
+        self.copy_engine: Any = None  # None: vccflow.copying
         accounts = load_accounts_file(config)
         self.panels = [Panel(self.model, i, accounts) for i in (0, 1)]
         self.details = Details()
@@ -297,6 +302,8 @@ class MainWindow(QMainWindow):
         self.details.go.connect(lambda row: self.go_to(row) if row is not None else self.go_to_selected())
         self.details.read_all.clicked.connect(self.read_for_usage)
         for side, p in enumerate(self.panels):
+            p.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            p.tree.customContextMenuRequested.connect(lambda pos, s=side: self._tree_menu(s, pos))
             p.choice.activated.connect(lambda _i, s=side: self.choose(s))
             p.button.clicked.connect(lambda _checked=False, s=side: self.press(s))
 
@@ -698,6 +705,58 @@ class MainWindow(QMainWindow):
                     s.errors.pop(row.container, None)
             self._need_list(row.container, SELECTED)
         self.selected()
+
+    def _tree_menu(self, side: int, pos: Any) -> None:
+        tree = self.panels[side].tree
+        index = tree.indexAt(pos)
+        row = self.model.row_at(index) if index.isValid() else None
+        if row is None:
+            return
+        self.last_side = side
+        self.panels[0].tree.setCurrentIndex(self.model.index_of(row))
+        menu = self.tree_menu(side, row)
+        if menu is not None:
+            self.show_menu(menu, tree.viewport().mapToGlobal(pos))
+
+    def tree_menu(self, side: int, row: Row) -> QMenu | None:
+        """The menu of a row of one panel: copying a plan into the other panel's account (user, 2026-12-22)."""
+        if row.kind != PLAN or not row.items[side]:
+            return None
+        menu = QMenu(self)
+        other = 1 - side
+        name = self.ws.sides[other].account if self.workers[other] else None
+        if name is None:
+            action = menu.addAction(texts.COPY_NO_OTHER)
+            action.setToolTip(texts.COPY_NO_OTHER_TIP)
+            action.setEnabled(False)
+        elif not self.panels[other].accounts.get(name, {}).get("allow_portal_writes"):
+            action = menu.addAction(texts.COPY_READ_ONLY.format(name))
+            action.setToolTip(texts.COPY_READ_ONLY_TIP.format(name))
+            action.setEnabled(False)
+        elif PLANS not in self.ws.sides[other].lists:
+            action = menu.addAction(texts.COPY_NOT_READ.format(name))
+            action.setEnabled(False)
+        else:
+            action = menu.addAction(texts.COPY_TO.format(name))
+            action.setToolTip(texts.COPY_TO_TIP)
+            action.triggered.connect(lambda _checked=False: self.copy_plan(side, row))
+        menu.setToolTipsVisible(True)
+        return menu
+
+    def copy_plan(self, side: int, row: Row) -> None:
+        """The copy wizard for a plan of one panel into the other panel's account; the copy is read again after."""
+        other = 1 - side
+        source, target = (load_account(self.ws.sides[i].account, self.config) for i in (side, other))
+        extra = {} if self.copy_engine is None else {"engine": self.copy_engine}
+        wizard = CopyWizard(source, row.items[side], target, self.ws.sides[other].lists[PLANS], parent=self, **extra)
+        self.run_dialog(wizard)
+        if wizard.copied and self.workers[other]:
+            s = self.ws.sides[other]
+            s.lists.pop(PLANS, None)
+            s.errors.pop(PLANS, None)
+            s.plans.pop(wizard.copied, None)
+            inventory.forget_cache(s.account, wizard.copied)
+            self._need_list(PLANS, SELECTED)
 
     def read_for_usage(self) -> None:
         """Every applet of every plan of both accounts, for the usage of data sources and Custom Configurations."""

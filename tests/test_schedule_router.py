@@ -272,3 +272,17 @@ def test_comparison_by_schedule_name_and_status_paths_both_ways():
     assert "'Schedule Router' path ScheduleMappings.Test is different: source 'DR Capture Empty' | target 'DC JavaScript'" in diffs
     assert "'Schedule Router' path FailureApplet is missing in the target (source goes to 'DR No Default')" in diffs
     assert compare_docs(doc(a), doc(json.loads(json.dumps(a))))["differences"] == []
+
+
+def test_a_schedule_not_to_create_leaves_its_router_unsaved(tmp_path, monkeypatch):
+    write_doc(tmp_path, router())
+    read_back(monkeypatch)
+    portal, schedules, report = FakePortal(), FakeSchedules([]), {}
+    import_plan(portal, tmp_path, PLAN_ID, "Scratch", dry_run=True, log=lambda _: None, schedules=schedules,
+                report=report)
+    assert report["schedules"] == [{"key": "Fab'n'Fit schedule", "name": "Fab'n'Fit schedule",
+                                    "used_by": ["Schedule Router"]}]
+    import_plan(portal, tmp_path, PLAN_ID, "Scratch", log=lambda _: None, schedules=schedules,
+                skip={"schedules": {"Fab'n'Fit schedule"}})
+    assert schedules.created == []
+    assert not any(w[0] == "save" and w[1] == "Schedule Router" for w in portal.writes)

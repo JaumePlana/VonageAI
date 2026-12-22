@@ -467,3 +467,15 @@ def test_fixed_choices_are_reported_as_the_page_words_them():
     assert "'My Queue' setting BreakoutAvailable: source Always | target First Retry" in diffs
     assert "'My Queue' setting WhisperOption: source Agent Only | target Off" in diffs
     assert "'My Queue' setting CallRouterAlgorithm: source Skills based (last in, first out) | target 9" in diffs
+
+
+def test_a_group_not_to_create_leaves_its_acd_unsaved(tmp_path, monkeypatch):
+    write_doc(tmp_path, acd_with(("France", "13102022001"), ("Roumanie", "13102022006")))
+    portal, groups, report = FakePortal(LOOKUPS), FakeGroups(TARGET_GROUPS), {}
+    monkeypatch.setattr("vccflow.importer.export.export_plan", lambda *a, **k: {"plan": {"initialApplet": "My Queue"},
+                                                                                  "applets": []})
+    import_plan(portal, tmp_path, PLAN_ID, "Scratch", dry_run=True, log=lambda _: None, groups=groups, report=report)
+    assert [(g["key"], g["used_by"]) for g in report["groups"]] == [("13102022006", ["My Queue"])]
+    import_plan(portal, tmp_path, PLAN_ID, "Scratch", log=lambda _: None, groups=groups,
+                skip={"groups": {"13102022006"}})
+    assert groups.created == [] and not any(w[0] == "save-acd" for w in portal.writes)

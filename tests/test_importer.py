@@ -327,3 +327,15 @@ def test_skipping_an_unsupported_applet_removes_it_from_menu_choices():
     menu = next(a for a in kept["applets"] if a["name"] == "MNU M")
     assert "Choices.2" not in menu["next"] and "Choices.0" in menu["next"]
     assert any("Choices.2" in n for n in notes)
+
+
+def test_an_announcer_without_announcement_is_created_and_not_saved(tmp_path, monkeypatch):
+    doc = plan_doc()
+    doc["applets"][0]["settings"]["AnnouncementType"] = "None"
+    doc["applets"][0]["media"] = []
+    write_plan(tmp_path, doc)
+    portal, logs = FakePortal(), []
+    monkeypatch.setattr("vccflow.importer.export.export_plan", lambda *a, **k: plan_doc())
+    import_plan(portal, tmp_path, TARGET, "zz Claude POC", log=logs.append)
+    assert ("create", "ANN A") in portal.writes and ("save", "ANN A") not in portal.writes
+    assert any("'ANN A' is created empty and not saved: it has no announcement in the source" in m for m in logs)

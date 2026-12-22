@@ -15,7 +15,7 @@ import copy
 import json
 import tempfile
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from vccflow import export
 from vccflow.names import find as find_name, why_same
@@ -464,7 +464,8 @@ def _times(g: dict) -> str:
 
 
 def _resolve_acd_lookups(applets: list[dict], target_groups: list[dict], presence: dict, log: Callable[[str], None],
-                        dry_run: bool, can_create: bool, source_groups: list[dict]) -> list[dict]:
+                        dry_run: bool, can_create: bool, source_groups: list[dict],
+                        skip: set[str] = frozenset()) -> list[dict]:
     """Match the ACDs' groups and presence states (warnings logged); return the groups to create, with
     the source's maximum times. Without the User Admin API (can_create False), a group to create stops
     the import."""
@@ -473,21 +474,62 @@ def _resolve_acd_lookups(applets: list[dict], target_groups: list[dict], presenc
         log(f"WARNING: {w}")
     for w in match_presence_states(applets, presence):
         log(f"WARNING: {w}")
-    if create and not can_create:
+    made = [g for g in create if g["groupDisplayId"] not in skip]  # skip: not created, as the user chose
+    if made and not can_create:
         raise PortalError("Cannot import: groups missing in the target account cannot be created without the "
                           "User Admin API (users:write): " + ", ".join(f"'{g['groupName']}' ({g['groupDisplayId']})"
-                                                                        for g in create))
+                                                                        for g in made))
     if create:
-        unknown = group_times(create, source_groups)
+        group_times(create, source_groups)
+    if made:
+        unknown = group_times(made, source_groups)
         if unknown:
             log(f"WARNING: the export has no definition of {count(len(unknown), 'group')} ({', '.join(unknown)}; "
                 f"exported without the User Admin API, users:read): {'it is' if len(unknown) == 1 else 'they are'} "
                 f"created with VCC Admin's default maximum times, {GROUP_DEFAULT_MAX_TIME} seconds")
-        log(f"NOTE: {count(len(create), 'group')} {are(len(create), dry_run)} created in the target account: "
-            + ", ".join(f"'{g['groupName']}' ({g['groupDisplayId']}, {_times(g)})" for g in create)
-            + f" ({'its' if len(create) == 1 else 'their'} source ID, name and maximum times; agents and presence "
+        log(f"NOTE: {count(len(made), 'group')} {are(len(made), dry_run)} created in the target account: "
+            + ", ".join(f"'{g['groupName']}' ({g['groupDisplayId']}, {_times(g)})" for g in made)
+            + f" ({'its' if len(made) == 1 else 'their'} source ID, name and maximum times; agents and presence "
             "states are not copied)")
     return create
+
+
+def _new_report() -> dict:
+    """What import_plan's checks found: the applets to copy and those left out, the target's applets, the problems
+    that stop the import, the data sources made to exist, and the skills, groups and schedules to create
+    ([{"key", "name", "used_by"}]; "..._later": the target has no applet to check them on yet, so they are
+    checked during the import)."""
+    return {"applets": [], "left_out": [], "target_applets": [], "initial": None, "problems": [], "data_sources": [],
+            "skills": [], "skills_later": False, "groups": [], "groups_later": False, "schedules": []}
+
+
+def _skill_names(a: dict) -> list[str]:
+    return [s["Name"] for s in a["settings"].get("Skills") or []]
+
+
+def _group_ids(a: dict) -> list[str]:
+    return [g["DisplayId"] for g in a["settings"].get("Groups") or []]
+
+
+def _users(applets: list[dict], kind: str, names: Callable[[dict], list], key: str) -> list[str]:
+    """The applets of this type that need key, by name."""
+    return sorted(a["name"] for a in applets if a["type"] == kind and key in names(a))
+
+
+def _left_out(applets: list[dict], wanted: list, key: Callable[[Any], str], skip: set[str], kind: str,
+              names: Callable[[dict], list], what: str, log: Callable[[str], None]) -> list:
+    """wanted without what the user chose not to create; the applets that need it are created empty, not saved."""
+    keep = []
+    for w in wanted:
+        k = key(w)
+        if k not in skip:
+            keep.append(w)
+            continue
+        for a in applets:
+            if a["type"] == kind and k in names(a) and not a.get(CREATE_ONLY):
+                a[CREATE_ONLY] = f"the {what} '{k}' is not created in the target account (chosen in the copy)"
+        log(f"NOTE: {what} '{k}' is not created, as chosen")
+    return keep
 
 
 def _create_groups(groups: GroupsClient, create: list[dict], log: Callable[[str], None]) -> list[dict]:
@@ -629,6 +671,8 @@ def import_plan(
     skills: SkillsClient | None = None,
     groups: GroupsClient | None = None,
     schedules: SchedulesClient | None = None,
+    report: dict | None = None,
+    skip: dict[str, set[str]] | None = None,
 ) -> list[str]:
     """Copy the exported plan in plan_dir into the target plan. Return the read-back differences.
 
@@ -643,7 +687,16 @@ def import_plan(
     Data sources the plan reads but does not set should exist in the target account. Missing
     ones are a warning (the portal saves such applets anyway); with require_data_sources
     they stop the import before any write.
+
+    For the desktop app's copy wizard: report, if given, is filled with what the checks found (see
+    _new_report); skip names what not to create, {"skills": names, "groups": display IDs, "schedules": names}:
+    the applets that need one of them are created empty and not saved (user, 2026-12-22). A dry run into a
+    plan that does not exist yet has target_plan_id None.
     """
+    if report is None:
+        report = {}
+    report.update(_new_report())
+    skip = {k: set(v) for k, v in (skip or {}).items()}
     doc = load_plan(plan_dir)
     # The source's auxiliary applet is not copied: it would count as setting its keys and hide them
     # from the check below. Its keys are checked against the target account instead.
@@ -655,11 +708,25 @@ def import_plan(
             f"{are(len(aux_keys))} checked against the target account")
     if skip_unsupported:
         doc, notes = drop_unsupported(doc)
+        report["left_out"] = notes
         for n in notes:
             log(f"NOTE: {n}")
-    listing = portal.list_applets(target_plan_id)
+    if target_plan_id is None:
+        if not dry_run:
+            raise PortalError(f"The target plan '{target_plan_name}' does not exist")
+        listing = {"name": target_plan_name, "applets": []}
+    else:
+        listing = portal.list_applets(target_plan_id)
     if listing.get("name") != target_plan_name:
         raise PortalError(f"Target plan is '{listing.get('name')}', expected '{target_plan_name}'")
+    for a in doc["applets"]:
+        if a["type"] == "DataAnnouncer" and not a.get(CREATE_ONLY) and a["settings"].get("AnnouncementType") in (
+                None, "", "None"):
+            # VCC refuses it: "'Announcement type' field is required." (JPlana OmniflowBenefits, 2026-12-22)
+            a[CREATE_ONLY] = "it has no announcement in the source (VCC saves an Announcer only with one)"
+    report["target_applets"] = [a["name"] for a in listing.get("applets", [])]
+    report["applets"] = [a["name"] for a in doc["applets"]]
+    report["initial"] = doc["plan"].get("initialApplet")
     problems = check_plan(doc, plan_dir, {a["name"] for a in listing.get("applets", [])})
     existing = portal.list_data_sources(target_plan_id)
     to_create: list[str] = []
@@ -684,6 +751,8 @@ def import_plan(
                     f"{'exists' if len(already) == 1 else 'exist'} in the target "
                     f"account, not added: {', '.join(already)}")
     aux_in_target = any(a["name"] == AUX_SDS for a in listing.get("applets", []))
+    report["data_sources"] = list(to_create)
+    report["problems"] = list(problems)
     if problems:
         raise PortalError("Cannot import:\n  " + "\n  ".join(problems))
     applets = doc["applets"]
@@ -709,6 +778,11 @@ def import_plan(
                 "after creating the applets, before saving any")
         else:
             skills_to_create = _resolve_skills(applets, existing_skills, log, skills is not None)
+        report["skills"] = [{"key": s, "name": s, "used_by": _users(applets, SKILL_TAGGER, _skill_names, s)}
+                            for s in skills_to_create]
+        report["skills_later"] = skills_unchecked
+        skills_to_create = _left_out(applets, skills_to_create, lambda s: s, skip.get("skills", set()),
+                                     SKILL_TAGGER, _skill_names, "skill", log)
         if skills_to_create:
             log(f"NOTE: {count(len(skills_to_create), 'skill')} {are(len(skills_to_create), dry_run)} created in "
                 f"the target account: {', '.join(repr(s) for s in skills_to_create)}")
@@ -735,7 +809,12 @@ def import_plan(
                 "checked after creating the applets, before saving any")
         else:
             groups_to_create = _resolve_acd_lookups(applets, target_groups, lookups["presence"], log, dry_run,
-                                                    groups is not None, doc.get("requires", {}).get("groups") or [])
+                                                    groups is not None, doc.get("requires", {}).get("groups") or [], skip.get("groups", set()))
+        report["groups"] = [{"key": g["groupDisplayId"], "name": f"{g['groupName']} ({g['groupDisplayId']})",
+                             "used_by": _users(applets, ACD, _group_ids, g["groupDisplayId"])} for g in groups_to_create]
+        report["groups_later"] = acd_unchecked
+        groups_to_create = _left_out(applets, groups_to_create, lambda g: g["groupDisplayId"], skip.get("groups", set()),
+                                     ACD, _group_ids, "group", log)
     # Schedule Routers: the schedule by name in the target account (Schedules API, admin:read), cloned
     # where the target lacks it or its service statuses.
     routers = [a for a in applets if a["type"] == SCHEDULE_ROUTER]
@@ -756,6 +835,14 @@ def import_plan(
             target_schedules)
         for w in warnings:
             log(f"WARNING: {w}")
+
+        def schedule_of(a: dict) -> list[str]:
+            return [chosen_schedules.get(a["settings"].get("Schedule"))]
+        report["schedules"] = [{"key": c["name"], "name": c["name"],
+                                "used_by": _users(applets, SCHEDULE_ROUTER, schedule_of, c["name"])}
+                               for c in schedules_to_create]
+        schedules_to_create = _left_out(applets, schedules_to_create, lambda c: c["name"],
+                                        skip.get("schedules", set()), SCHEDULE_ROUTER, schedule_of, "schedule", log)
         if schedules_to_create:
             log(f"NOTE: {count(len(schedules_to_create), 'schedule')} {are(len(schedules_to_create), dry_run)} "
                 "created in the target "
@@ -865,7 +952,9 @@ def import_plan(
             form = portal.get_acd(by_name[acds[0]["name"]])["form"]
             target_groups = target_groups if target_groups is not None else acd_groups(form)
             late = _resolve_acd_lookups(applets, target_groups, acd_presence_states(form), log, False, groups is not None,
-                                        doc.get("requires", {}).get("groups") or [])
+                                        doc.get("requires", {}).get("groups") or [], skip.get("groups", set()))
+            late = _left_out(applets, late, lambda g: g["groupDisplayId"], skip.get("groups", set()), ACD, _group_ids,
+                             "group", log)
             if late:
                 created_groups += _create_groups(groups, late, log)
 

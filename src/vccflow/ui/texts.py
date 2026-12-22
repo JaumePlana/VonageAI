@@ -167,3 +167,62 @@ COMPARE_ALL = "Compare &everything"
 COMPARE_ALL_TIP = "Reads every list and every plan both accounts have. About 10 seconds per plan and account."
 STOP = "&Stop reading"
 WHERE = "Where"
+
+# Copying an Interaction Plan (copy_wizard.py)
+COPY_TO = "&Copy to {}…"
+COPY_TO_TIP = "Copies this Interaction Plan into the other panel's account, step by step, asking before it writes."
+COPY_NO_OTHER = "Copy to the other account…"
+COPY_NO_OTHER_TIP = "Connect an account in the other panel first."
+COPY_READ_ONLY = "{} is read-only"
+COPY_READ_ONLY_TIP = "vccflow may not write to {}: allow_portal_writes is not set for it in accounts.toml."
+COPY_NOT_READ = "Copy to {}: reading its plans…"
+CW_WINDOW = "Copy '{}' to {}"
+CW_TARGET_TITLE = "Target plan"
+CW_TARGET_SUB = "Where to copy '{}' from {} in {}."
+CW_NEW_PLAN = "New plan '{}'"
+CW_PROPERTIES = "Data sources set by the Interaction Plan"
+CW_KEEP = "Leave the target's unchanged"
+CW_ADD = "Add the source's to the target's (a data source both have gets the source's value)"
+CW_APPLY = "Apply the source's: the target keeps only them"
+CW_DONT_COPY = "Don't copy them"
+CW_COPY = "Copy them"
+CW_NO_PROPERTIES = "Neither plan sets data sources."
+CW_PROPERTY_COLUMNS = ["Data source", "Source", "Target now", "After the copy"]
+CW_CHECK_TITLE = "Checks"
+CW_CHECK_SUB = "The source is exported and the copy into '{}' in {} is checked. Nothing is written yet."
+CW_CHECKING = "Checking…"
+CW_CANNOT = "The plan cannot be copied:\n{}"
+CW_APPLETS = "{} applets will be copied."
+CW_LEFT_OUT = "Left out (they cannot be copied yet): {}"
+CW_DATA_SOURCES = ("Data sources the target account lacks are made to exist by the auxiliary applet "
+                   "'zz vccflow Aux Data Sources': {}")
+CW_LATER = {"skills": "The target account has no Skill Tagger yet: its skills are checked during the copy.",
+            "groups": "The target account has no ACD yet: its groups are checked during the copy."}
+CW_NEW_PLAN_NOTE = ("'{}' is created with the source's name only: its other settings (reporting group, Outbound CLID, "
+                    "transfers) are not copied.")
+CW_INITIAL_CHANGES = "The target's initial applet changes from '{}' to '{}'."
+CW_INITIAL_NONE = "The source has no initial applet: none is set."
+CW_CREATE_COLUMNS = ["Created in the target account", "Used by"]
+CW_KINDS = {"skills": "Skills", "groups": "Groups", "schedules": "Schedules"}
+CW_ONE = {"skills": "skill", "groups": "group", "schedules": "schedule"}
+CW_CONFIRM_ADD = "Add the {} applets to '{}', which already has {} applets"
+CW_SUMMARY_TITLE = "Ready to copy"
+CW_COPY_BUTTON = "&Copy"
+CW_SUM_NEW = "Create the plan '{}' in {}."
+CW_SUM_INTO = "Copy into '{}' in {}, which has {} applets now."
+CW_SUM_APPLETS = "{} applets from '{}' in {}."
+CW_SUM_PROPERTIES = {"keep": "The plan's data sources are left unchanged.",
+                     "add": "The source plan's data sources are added to the target's.",
+                     "apply": "The source plan's data sources replace the target's.",
+                     "new-keep": "The source plan's data sources are not copied.",
+                     "new-apply": "The source plan's data sources are copied."}
+CW_SUM_CREATE = {"skills": "Skills created: {}", "groups": "Groups created: {}", "schedules": "Schedules created: {}"}
+CW_SUM_NOT_CREATED = "The {} {} is not created: {} created empty and not saved."
+CW_SUM_COMPARE = "Then both plans are compared."
+CW_RUN_TITLE = "Copying"
+CW_RUN_SUB = "'{}' into '{}' in {}."
+CW_COPYING = "Copying… The wizard can be closed when it has finished."
+CW_DONE = "Copied into '{}'. Both plans are the same."
+CW_DONE_DIFFERENT = "Copied, with {} differences or problems: see the log."
+CW_FAILED = "The copy failed: {}"
+CW_CLOSE = "Close"

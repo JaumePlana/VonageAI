@@ -460,3 +460,107 @@ def test_the_theme_changes_the_colours_and_is_remembered(app, window):
             pytest.skip("this platform does not change the colour scheme")
         assert theme.colour(State.ONE_SIDE) == QColor(purple)
     assert window.preferences.value("theme") == "light"
+
+
+class FakeEngine:
+    """Stands for vccflow.copying in the copy wizard."""
+
+    def __init__(self, report):
+        self.report, self.calls = report, []
+
+    def export_source(self, job, log):
+        self.calls.append("export")
+        log("exported")
+        job.folder = "somewhere"
+
+    def check(self, job, log):
+        self.calls.append(("check", job.target_plan_id))
+        return {"applets": ["A", "B"], "left_out": [], "data_sources": [], "skills_later": False,
+                "groups_later": False, "groups": [], "schedules": [], "initial": "A", "problems": [], **self.report}
+
+    def run(self, job, source_properties, log):
+        self.calls.append(("run", job.target_plan_id, job.skip, job.properties))
+        return {"plan_id": job.target_plan_id or "made", "differences": [],
+                "report": {"differences": [], "problems": []}}
+
+
+def plans_row(w, name):
+    return next(r for r in w.ws.container("plans").children if r.items[0] and r.items[0].name == name
+                or r.items[1] and r.items[1].name == name)
+
+
+def test_copy_is_offered_only_into_an_account_that_allows_writes(app, window):
+    connect(app, window)
+    window._need_list("plans", 0)
+    idle(app, window)
+    fr = plans_row(window, "FR")
+    into_test = window.tree_menu(1, fr).actions()[0]
+    assert into_test.text() == "&Copy to acme-test…" and into_test.isEnabled()
+    into_prod = window.tree_menu(0, fr).actions()[0]
+    assert into_prod.text() == "acme-prod is read-only" and not into_prod.isEnabled()
+    assert window.tree_menu(1, plans_row(window, "Only test")) is None  # not in that panel
+    window.disconnect_side(1)
+    idle(app, window)
+    alone = window.tree_menu(0, plans_row(window, "FR")).actions()[0]
+    assert alone.text() == "Copy to the other account…" and not alone.isEnabled()
+
+
+def test_copy_wizard_into_the_plan_of_the_same_name(app, window):
+    connect(app, window)
+    window._need_list("plans", 0)
+    idle(app, window)
+    engine = FakeEngine({"target_applets": ["A", "B"],
+                         "skills": [{"key": "X", "name": "X", "used_by": ["ST"]},
+                                    {"key": "Y", "name": "Y", "used_by": ["ST"]}]})
+    window.copy_engine = engine
+    seen = {}
+
+    def drive(wizard):
+        wizard.show()
+        target, check = wizard.pages[0], wizard.pages[1]
+        assert target.target().name == "FR"  # the same name, chosen already
+        assert target.keep.isChecked() and target.add.isVisible()
+        wizard.next()
+        wait(app, lambda: check.report is not None)
+        assert engine.calls == ["export", ("check", "acme-test/FR")]
+        assert not check.isComplete()  # the target has applets: they are added only when confirmed
+        assert check.confirm.text() == "Add the 2 applets to 'FR', which already has 2 applets"
+        check.confirm.setChecked(True)
+        skills = check.create.topLevelItem(0)
+        skills.child(1).setCheckState(0, Qt.CheckState.Unchecked)
+        assert check.isComplete()
+        wizard.next()
+        seen["summary"] = wizard.summary()
+        wizard.next()  # "Copy"
+        wait(app, lambda: wizard.pages[3].done)
+        wizard.accept()
+
+    window.run_dialog = drive
+    before = FakeAccount.calls.count(("acme-test", "plans"))
+    window.copy_plan(1, plans_row(window, "FR"))
+    assert engine.calls[-1] == ("run", "acme-test/FR", {"skills": {"Y"}}, "keep")
+    assert "Skills created: X" in seen["summary"]
+    assert "The skill Y is not created: ST created empty and not saved." in seen["summary"]
+    idle(app, window)
+    assert FakeAccount.calls.count(("acme-test", "plans")) == before + 1  # the target's plans read again
+
+
+def test_copy_wizard_offers_a_new_plan_with_the_source_name(app):
+    from vccflow.config import Account
+    from vccflow.ui.copy_wizard import CopyWizard
+
+    engine = FakeEngine({"target_applets": [], "skills": []})
+    source = Item("Only test", "s-id", raw={"interactionProperties": [{"key": "Brand", "value": "V"}]})
+    wizard = CopyWizard(Account(name="a", region="emea"), source, Account(name="b", region="emea"),
+                        [Item("FR", "fr-id")], engine=engine)
+    wizard.show()
+    target = wizard.pages[0]
+    assert target.plans.item(0).text() == "New plan 'Only test'" and target.target() is None
+    assert target.apply.isChecked() and not target.add.isVisible()  # a new plan gets the source's data sources
+    assert target.table.item(0, 3).text() == "V"
+    wizard.next()
+    wait(app, lambda: wizard.pages[1].report is not None)
+    assert wizard.pages[1].isComplete() and engine.calls[-1] == ("check", None)
+    wizard.next()
+    assert wizard.summary()[0] == "Create the plan 'Only test' in b."
+    wizard.close()
