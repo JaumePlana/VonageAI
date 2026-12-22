@@ -42,6 +42,7 @@ Two accounts side by side, read-only on VCC: destinations, mappings, Interaction
 - Settings are sorted alphabetically (weekdays as in the week). A Data Router's rules come first, numbered and in the left account's order; `(rule 3 here)` is the rule's number on the right where it is another one. Entries only one account has (rules, data sources, skills, special days...) are purple, other differences red.
 - Lists are read when you open them, a plan's settings when you open the plan (about 10 s per plan and account). *Compare > Compare everything* reads all of it; *Esc* stops. *F5* reads the selected item again.
 - Settings read are kept in `exports/<account>/ui-cache/` (private, git-ignored) and used the next time: the plan's line says when they were read. Values that may hold a password are never shown or saved, only whether they differ.
+- **Usage:** select a data source or a Custom Configuration to see, applet by applet, where each account sets or reads it; purple where only one account uses it there, red where it is used another way. It needs every plan read, also the plans only one account has: the button under the summary, or *Compare > Read all plans (for usage)*, does that (about 10 s per plan and account). What an applet uses is taken before secrets are hidden, so a `#(Custom Configuration)` inside a Data Connector definition counts, but the definition is never shown.
 - *View > Theme*: follow the system, light or dark.
 
 ## Usage

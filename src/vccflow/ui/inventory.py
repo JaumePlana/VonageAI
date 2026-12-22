@@ -250,10 +250,25 @@ class Connection:
         """{"readAt", "entry"}: the applet's settings, without secrets."""
         with tempfile.TemporaryDirectory() as tmp:  # its audio is only needed for the hash of its content
             entry = export.read_applet(self.portal, plan_id, applet, Path(tmp), listing, log=lambda _: None)
-        return {"readAt": datetime.now().isoformat(timespec="seconds"), "entry": settings.scrub_applet(entry, self.key)}
+        return {"readAt": datetime.now().isoformat(timespec="seconds"), "entry": settings.scrub_applet(entry, self.key),
+                "uses": uses(entry)}
 
 
 # --- results saved between sessions: exports/<account>/ui-cache/<plan ID>.json, without secrets ---
+
+CONFIGURATION = re.compile(r"#\(([^()]*)\)")  # #(Custom Configuration)
+
+
+def uses(entry: dict) -> dict[str, list[str]]:
+    """The data sources the applet sets and reads, and the Custom Configurations it reads (user, 2026-12-22).
+    From the settings as read, before secrets are hidden: a #(Name) in a hidden definition would be lost."""
+    found = {"set": export.data_sources_created(entry), "read": export.data_sources_used(entry)}
+    if "form" in entry:  # an applet vccflow cannot export: what its editor page holds
+        found["read"] |= {n for t in export._strings(entry["form"]) for n in export.PLACEHOLDER.findall(t)}
+    found["config"] = {n for t in export._strings([entry.get("settings"), entry.get("form")])
+                       for n in CONFIGURATION.findall(t)}
+    return {k: sorted(v, key=str.lower) for k, v in found.items()}
+
 
 def applet_key(applet: dict) -> str:
     return str(applet.get("guid") or applet.get("id") or applet["name"])
@@ -264,13 +279,14 @@ def _cache_file(account: str, plan_id: str) -> Path:
 
 
 def load_cache(account: str, plan_id: str, listing: list[dict]) -> dict[str, dict]:
-    """The saved settings of the applets still in the plan with the same name and type."""
+    """The saved settings of the applets still in the plan with the same name and type. Those saved before
+    what they use was kept with them (2026-12-22) are read again."""
     try:
         saved = json.loads(_cache_file(account, plan_id).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     now = {applet_key(a): a for a in listing}
-    return {k: e for k, e in saved.items() if k in now
+    return {k: e for k, e in saved.items() if k in now and "uses" in e
             and (e["entry"]["name"], e["entry"]["kind"]) == (now[k]["name"], now[k]["appletType"])}
 
 

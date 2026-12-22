@@ -66,8 +66,9 @@ class FakeAccount:
         if self.gate:
             self.gate.wait(5)
         value = self.PLANS[self.name][plan_id.split("/")[1]][applet["name"]]
-        return {"readAt": "2026-12-21T10:00:00", "entry": {
-            "name": applet["name"], "kind": "Set Data Source", "type": "SetDataSource", "settings": {"x": value}, "next": {}}}
+        entry = {"name": applet["name"], "kind": "Set Data Source", "type": "SetDataSource", "next": {},
+                 "settings": {"x": value, "DataSources": [{"Key": "Team", "Value": value}]}}
+        return {"readAt": "2026-12-21T10:00:00", "entry": entry, "uses": inventory.uses(entry)}
 
 
 @pytest.fixture(scope="module")
@@ -175,7 +176,7 @@ def test_opening_a_plan_compares_its_applets(app, window):
     idle(app, window)
     assert window.details.table.item(0, 2).text() == "1"
     window.panels[0].tree.setCurrentIndex(window.model.index_of(child(fr, "B")))
-    assert [window.details.table.item(0, c).text() for c in range(3)] == ["x", "1", "2"]
+    assert [window.details.table.item(1, c).text() for c in range(3)] == ["x", "1", "2"]
     assert window.details.table.item(0, 1).foreground().color() == theme.colour(State.DIFFERENT)
     # Saved for the next time, for both accounts.
     assert len(list(inventory.EXPORTS.glob("*/ui-cache/*.json"))) == 2
@@ -319,6 +320,27 @@ def test_a_panel_without_account_is_blank_and_gets_its_arrows_with_it(app, windo
     tree.viewport().removeEventFilter(watch)
     assert 0 in painted  # from the left edge, where the arrows are
     assert len(colours()) > 1
+
+
+def test_usage_of_a_data_source_reads_every_plan(app, window, monkeypatch):
+    monkeypatch.setattr(FakeAccount, "load", lambda self, key: [Item("Team")] if key == "data-sources"
+                        else [Item(n, f"{self.name}/{n}") for n in self.PLANS[self.name]])
+    connect(app, window)
+    sources = window.ws.container("data-sources")
+    open_(app, window, sources)
+    window.panels[0].tree.setCurrentIndex(window.model.index_of(sources.children[0]))
+    app.processEvents()
+    assert window.details.read_all.isVisible() and window.details.table.rowCount() == 0
+    QTest.mouseClick(window.details.read_all, Qt.MouseButton.LeftButton)
+    idle(app, window)
+    table = window.details.table
+    got = [tuple(table.item(r, c).text() for c in range(3)) for r in range(table.rowCount())]
+    assert got == [("FR › A (Set Data Source)", "set", "set"), ("FR › B (Set Data Source)", "set", "set"),
+                   ("FR › C (Set Data Source)", "(no such applet)", "set"),
+                   ("Only test › Z (Set Data Source)", "set", "(no such plan)")]
+    assert not window.details.read_all.isVisible() and not window.usage
+    assert ("acme-test", "acme-test/Only test", "Z") in FakeAccount.calls  # also the plan one account has
+    assert table.horizontalHeaderItem(0).text() == "Applet"
 
 
 def test_a_new_connection(app, window, monkeypatch):

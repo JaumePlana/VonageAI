@@ -19,7 +19,7 @@ from vccflow.ui import inventory, texts, theme
 from vccflow.ui.connection import NewConnection
 from vccflow.ui.inventory import PLANS
 from vccflow.ui.model import PairModel, PanelTree
-from vccflow.ui.rows import APPLET, CONTAINER, PLAN, Row, Side, State, Workspace
+from vccflow.ui.rows import APPLET, CONTAINER, ITEM, PLAN, USAGE, Row, Side, State, Workspace
 from vccflow.ui.worker import ALL, OPEN, SELECTED, Job, Worker
 
 ADD = object()  # the entry of the account list that adds one
@@ -105,6 +105,8 @@ class Details(QWidget):
         self.title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.title.setCursor(Qt.CursorShape.PointingHandCursor)
         self.findings = QTextBrowser()
+        self.read_all = QPushButton(texts.USAGE_BUTTON)
+        self.read_all.hide()
         self.table = QTableWidget(0, 3)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().hide()
@@ -117,17 +119,20 @@ class Details(QWidget):
         box.setContentsMargins(4, 0, 4, 4)
         for w in (self.title, self.findings):
             box.addWidget(w)
+        box.addWidget(self.read_all, 0, Qt.AlignmentFlag.AlignLeft)
         box.addWidget(self.table, 1)
         self.findings.hide()
 
     def show_item(self, title: str, findings: str, accounts: list[str | None],
-                  rows: list[tuple[str, str, str, State]]) -> None:
+                  rows: list[tuple[str, str, str, State]], setting: str = texts.SETTING,
+                  read_all: bool = False) -> None:
         self.title.setText(title)
+        self.read_all.setVisible(read_all)
         self.findings.setVisible(bool(findings))
         self.findings.setHtml(findings)
         self.findings.document().setTextWidth(self.table.width() - 24)
         self.findings.setFixedHeight(min(int(self.findings.document().size().height()) + 6, MAX_FINDINGS))
-        self.table.setHorizontalHeaderLabels([texts.SETTING, accounts[0] or texts.LEFT, accounts[1] or texts.RIGHT])
+        self.table.setHorizontalHeaderLabels([setting, accounts[0] or texts.LEFT, accounts[1] or texts.RIGHT])
         self.table.setRowCount(len(rows))
         for r, (*values, state) in enumerate(rows):
             for c, text in enumerate(values):
@@ -152,6 +157,7 @@ class MainWindow(QMainWindow):
         self.workers: list[Worker | None] = [None, None]
         self.unsaved: set[tuple[int, str]] = set()  # (side, plan) with settings read since they were last saved
         self.everything = False  # "Compare everything" is under way
+        self.usage = False  # "Read all plans" is under way
         self.last_side = 0  # the panel used last
         accounts = load_accounts_file(config)
         self.panels = [Panel(self.model, i, accounts) for i in (0, 1)]
@@ -211,6 +217,7 @@ class MainWindow(QMainWindow):
             group.addAction(a)
         menu = self.menuBar().addMenu(texts.MENU_COMPARE)
         self.refresh_action = action(menu, texts.REFRESH, self.refresh, QKeySequence(Qt.Key.Key_F5))
+        self.usage_action = action(menu, texts.READ_USAGE, self.read_for_usage, tip=texts.READ_USAGE_TIP)
         self.all_action = action(menu, texts.COMPARE_ALL, self.compare_everything, tip=texts.COMPARE_ALL_TIP)
         self.stop_action = action(menu, texts.STOP, self.stop_reading, QKeySequence(Qt.Key.Key_Escape))
 
@@ -228,6 +235,7 @@ class MainWindow(QMainWindow):
             this.collapsed.connect(lambda i, o=other: self._opened(i, o, False))
             this.verticalScrollBar().valueChanged.connect(other.verticalScrollBar().setValue)
         self.details.title.clicked.connect(self.go_to_selected)
+        self.details.read_all.clicked.connect(self.read_for_usage)
         for side, p in enumerate(self.panels):
             p.choice.activated.connect(lambda _i, s=side: self.choose(s))
             p.button.clicked.connect(lambda _checked=False, s=side: self.press(s))
@@ -306,7 +314,7 @@ class MainWindow(QMainWindow):
     def disconnect_side(self, side: int) -> None:
         """Empty a panel. The login stays: vccflow never logs out of VCC."""
         self._drop_worker(side)
-        self.everything = False
+        self.everything = self.usage = False
         self.ws.sides[side] = Side()
         self._show_account(side, None, False)
         self.panels[side].status.clear()
@@ -326,12 +334,12 @@ class MainWindow(QMainWindow):
         """Ask for whatever is open in the tree and has not been read."""
         for c in self.ws.root.children:
             loaded = any(c.container in s.lists for s in self.ws.sides)
-            if c.expanded or loaded or self.everything:
+            if c.expanded or loaded or self.everything or (self.usage and c.container == PLANS):
                 self._need_list(c.container, OPEN if c.expanded or loaded else ALL)
             self.ws.settle(c)
             for plan in c.children:
-                if plan.kind == PLAN and plan.expanded:
-                    self._need_plan(plan, OPEN)
+                if plan.kind == PLAN and (plan.expanded or self.usage):
+                    self._need_plan(plan, OPEN if plan.expanded else ALL)
         self.model.all_changed()
         self.selected()
 
@@ -351,14 +359,14 @@ class MainWindow(QMainWindow):
         self.model.changed(self.ws.container(key))
 
     def _need_plan(self, plan: Row, priority: int) -> None:
-        """The plan's applets and, if both accounts have it, their settings."""
+        """The plan's applets and, if both accounts have it, their settings; all of them for the usage."""
         for i, it in enumerate(plan.items):
             if it and it.id not in self.ws.sides[i].errors and self.ws.sides[i].plan(it.id).listing is None:
                 self._ask(i, Job("applets", it.id), priority)
         self.model.changed(plan)
-        if plan.both and self.ws.listed(plan):
+        if (plan.both or self.usage) and self.ws.listed(plan):
             for applet in plan.children:
-                if applet.both and applet.items[0].hint == applet.items[1].hint:
+                if self.usage or (applet.both and applet.items[0].hint == applet.items[1].hint):
                     self._need_applet(applet, priority)
 
     def _need_applet(self, applet: Row, priority: int) -> None:
@@ -388,6 +396,8 @@ class MainWindow(QMainWindow):
             s.plans[job.plan] = result
             for plan in self._plan_rows(side, job.plan):
                 self.rebuild_plan(plan)
+            if self._showing_usage():
+                self.selected(read=False)
         elif job.kind == "applet":
             s.plan(job.plan).entries[job.key] = result
             self.unsaved.add((side, job.plan))
@@ -440,6 +450,12 @@ class MainWindow(QMainWindow):
                     self.model.changed(applet)
                     if self.current() in (applet, plan):
                         self.selected(read=False)
+        if self._showing_usage():
+            self.selected(read=False)
+
+    def _showing_usage(self) -> bool:
+        row = self.current()
+        return row is not None and row.kind == ITEM and row.container in USAGE
 
     # --- the tree ---
 
@@ -452,7 +468,7 @@ class MainWindow(QMainWindow):
         self.model.changed(parent)
         self._reopen(parent)
         for plan in parent.children:
-            if plan.kind == PLAN and (plan.expanded or (self.everything and plan.both)):
+            if plan.kind == PLAN and (plan.expanded or (self.everything and plan.both) or self.usage):
                 self._need_plan(plan, OPEN if plan.expanded else ALL)
         self._reselect(chosen, parent)
 
@@ -464,7 +480,7 @@ class MainWindow(QMainWindow):
         self.ws.settle(plan.parent)
         self.model.changed(plan)
         self._reopen(plan)
-        if plan.expanded or (self.everything and plan.both):
+        if plan.expanded or (self.everything and plan.both) or self.usage:
             self._need_plan(plan, OPEN if plan.expanded else ALL)
         self._reselect(chosen, plan)
 
@@ -541,6 +557,14 @@ class MainWindow(QMainWindow):
         side = 0 if self.model.there(row, 0) else 1
         kind = f" ({html.escape(row.items[side].hint)})" if row.kind == APPLET else ""
         title = f"<b>{html.escape(self.model.path(row, side))}</b>{kind} — {html.escape(self.model.state_text(row))}"
+        if row.kind == ITEM and row.container in USAGE:
+            rows = self.ws.usage(row)
+            summary = "<b>" + texts.USAGE + "</b><ul style='margin:0'>" + "".join(
+                f"<li>{html.escape(x)}</li>" for x in self.ws.usage_summary(row, rows)) + "</ul>"
+            busy = self.usage and any(w and w.pending() for w in self.workers)
+            self.details.show_item(title, self._findings(row) + summary, accounts, rows, texts.APPLET,
+                                   read_all=not busy and not self.ws.usage_complete() and any(self.workers))
+            return
         rows = self.ws.details(row)
         if row.kind == APPLET and any(it and self.ws.entry(row, i) is None and self._reading_applet(row, i)
                                       for i, it in enumerate(row.items)):
@@ -608,6 +632,14 @@ class MainWindow(QMainWindow):
             self._need_list(row.container, SELECTED)
         self.selected()
 
+    def read_for_usage(self) -> None:
+        """Every applet of every plan of both accounts, for the usage of data sources and Custom Configurations."""
+        self.usage = True
+        self._need_list(PLANS, ALL)
+        for plan in self.ws.container(PLANS).children:
+            self._need_plan(plan, ALL)
+        self.selected(read=False)
+
     def compare_everything(self) -> None:
         self.everything = True
         for c in self.ws.root.children:
@@ -617,7 +649,7 @@ class MainWindow(QMainWindow):
                 self._need_plan(plan, ALL)
 
     def stop_reading(self) -> None:
-        self.everything = False
+        self.everything = self.usage = False
         for i, w in enumerate(self.workers):
             if w and self.ws.sides[i].account:
                 w.clear()
@@ -635,8 +667,12 @@ class MainWindow(QMainWindow):
         busy = [texts.READS_LEFT.format(n, c) for n, c in left if c]
         self.statusBar().showMessage("   ".join(busy) or texts.READY)
         if not busy:
-            self.everything = False
+            if self.usage and self._showing_usage():
+                self.usage = False
+                self.selected(read=False)  # the button again, if something could not be read
+            self.everything = self.usage = False
         both = all(s.account for s in self.ws.sides) and all(self.workers)
+        self.usage_action.setEnabled(any(self.workers) and not self.usage)
         self.all_action.setEnabled(both and not self.everything)
         self.stop_action.setEnabled(bool(busy))
         self.refresh_action.setEnabled(any(self.workers))

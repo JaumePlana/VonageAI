@@ -25,6 +25,8 @@ class State(Enum):
     UNKNOWN = "unknown"      # in both, not compared yet
 
 
+# What the usage of an item of these lists is made of: see inventory.uses().
+USAGE = {"data-sources": ("set", "read"), "custom-configurations": ("config",)}
 ROOT, CONTAINER, ITEM, PLAN, APPLET, FOLDER = "root", "container", "item", "plan", "applet", "folder"
 _ids = itertools.count(1)
 
@@ -257,6 +259,91 @@ class Workspace:
         if x.name != y.name:
             row.notes.insert(0, texts.NAMES_DIFFER.format(x.name, y.name))
         row.state = State.DIFFERENT if row.differences else State.EQUAL
+
+    # --- usage of a data source or a Custom Configuration (user, 2026-12-22) ---
+
+    def plans_read(self, side: int) -> tuple[int, int] | None:
+        """(plans whose applets have all been read, plans), or None without the list of plans."""
+        s = self.sides[side]
+        if not s.account or PLANS not in s.lists:
+            return None
+        return sum(self._plan_read(side, p.id) for p in s.lists[PLANS]), len(s.lists[PLANS])
+
+    def _plan_read(self, side: int, plan_id: str) -> bool:
+        s = self.sides[side]
+        data = s.plans.get(plan_id)
+        if plan_id in s.errors:
+            return True
+        if data is None or data.listing is None:
+            return False
+        return all(applet_key(a) in data.entries or f"{plan_id}/{applet_key(a)}" in s.errors for a in data.listing)
+
+    def _uses(self, applet: Row, side: int, names: set[str], kinds: tuple[str, ...]) -> list[str] | None:
+        """How the applet uses one of the names on one side; None if it is not read yet."""
+        it, plan = applet.items[side], applet.parent.items[side]
+        found = self.sides[side].plans[plan.id].entries.get(it.id) if plan and plan.id in self.sides[side].plans else None
+        if found is None:
+            return None
+        used = found.get("uses") or {}
+        return [k for k in kinds if any(n.lower() in names for n in used.get(k, ()))]
+
+    def usage(self, row: Row) -> list[tuple[str, str, str, State]]:
+        """(plan › applet (type), how the left one uses it, how the right one, state), for an item of USAGE."""
+        kinds = USAGE[row.container]
+        names = {it.name.lower() for it in row.items if it}
+        out = []
+        for plan in self.container(PLANS).children:
+            for applet in plan.children:
+                roles = [None if not applet.items[i] else self._uses(applet, i, names, kinds) for i in (0, 1)]
+                if not any(roles):
+                    continue
+                cells = []
+                for i, r in enumerate(roles):
+                    if not self.sides[i].account:
+                        cells.append("")
+                    elif r is None:
+                        missing = not applet.items[i]
+                        cells.append(texts.USE_NO_PLAN if not plan.items[i] else texts.USE_NO_APPLET if missing
+                                     else texts.USE_NOT_READ)
+                    else:
+                        cells.append(", ".join(dict.fromkeys(texts.USE[k] for k in r)))
+                state = State.NEUTRAL
+                if all(s.account for s in self.sides):
+                    absent = [not applet.items[i] or roles[i] == [] for i in (0, 1)]
+                    if any(absent):
+                        state = State.ONE_SIDE
+                    elif None not in roles and roles[0] != roles[1]:
+                        state = State.DIFFERENT
+                it = applet.items[0] or applet.items[1]
+                plan_name = (plan.items[0] or plan.items[1]).name
+                out.append((f"{plan_name} › {it.name} ({it.hint})", *cells, state))
+        return sorted(out, key=lambda r: r[0].lower())
+
+    def usage_summary(self, row: Row, rows: list[tuple[str, str, str, State]]) -> list[str]:
+        lines = []
+        for i, s in enumerate(self.sides):
+            if not s.account:
+                continue
+            read = self.plans_read(i)
+            used = [r for r in rows if r[1 + i] and r[1 + i] not in (texts.USE_NOT_READ, texts.USE_NO_PLAN,
+                                                                         texts.USE_NO_APPLET)]
+            lines.append(texts.USAGE_COUNT.format(s.account, len(used), len({r[0].split(" › ")[0] for r in used})))
+            if read is None:
+                lines.append(texts.USAGE_NO_PLANS.format(s.account))
+            elif read[0] < read[1]:
+                lines.append(texts.USAGE_PART.format(s.account, *read))
+        if not rows:
+            lines.append(texts.USAGE_NONE)
+        one = sum(r[3] == State.ONE_SIDE for r in rows)
+        other = sum(r[3] == State.DIFFERENT for r in rows)
+        if one:
+            lines.append(texts.USAGE_ONE_SIDE.format(one))
+        if other:
+            lines.append(texts.USAGE_OTHER.format(other))
+        return lines
+
+    def usage_complete(self) -> bool:
+        return all(not s.account or (r := self.plans_read(i)) and r[0] == r[1] for i, s in enumerate(self.sides))
 
     # --- details ---
 

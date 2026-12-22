@@ -118,7 +118,7 @@ def test_nothing_is_called_missing_while_the_other_list_is_unknown(why):
 def applet(name, kind="Set Data Source", **values):
     listed = {"name": name, "guid": f"g-{name}", "appletType": kind}
     entry = {"name": name, "kind": kind, "type": "SetDataSource", "settings": values, "next": {}}
-    return listed, {"readAt": "2026-12-21T10:00:00", "entry": entry}
+    return listed, {"readAt": "2026-12-21T10:00:00", "entry": entry, "uses": inventory.uses(entry)}
 
 
 def plan_data(*applets, read=True):
@@ -239,6 +239,39 @@ def test_entries_only_one_account_has_are_not_marked_as_different():
 
 
 # --- reading an account ---
+
+def test_what_an_applet_uses_is_kept_before_its_secrets_are_hidden():
+    entry = {"name": "DC", "kind": "Data Connector", "type": "DataConnector", "settings": {
+        "ApiInteractionDefinition": "<Url>https://#(MyDomain)/x?id=$(Case)</Url><Body>client_secret=#(Secret)</Body>"
+                                    "<Destination>Token</Destination>"}}
+    assert inventory.uses(entry) == {"set": ["Token"], "read": ["Case"], "config": ["MyDomain", "Secret"]}
+    assert "#(MyDomain)" not in str(settings.scrub_applet(entry, b"k"))  # why: the definition is hidden
+
+
+def test_usage_of_a_data_source_in_both_accounts():
+    def sds(name, **values):
+        listed, read = applet(name)
+        read["entry"]["settings"] = {"DataSources": [{"Key": k, "Value": v} for k, v in values.items()]}
+        read["uses"] = inventory.uses(read["entry"])
+        return listed, read
+
+    left = plan_data(sds("A", Team="1"), sds("B", Lang="$(Team)"), sds("C", Other="1"))
+    right = plan_data(sds("A", TEAM="2"), sds("B", Lang="de"), sds("C", Other="$(team)"), sds("D", Team="x"))
+    ws, _ = plans(left, right)
+    ws.sides[0].lists["data-sources"] = [Item("Team")]
+    ws.sides[1].lists["data-sources"] = [Item("TEAM")]
+    row = show(ws, "data-sources").children[0]
+    assert ws.usage(row) == [("FR › A (Set Data Source)", "set", "set", State.NEUTRAL),
+                             ("FR › B (Set Data Source)", "read", "", State.ONE_SIDE),
+                             ("FR › C (Set Data Source)", "", "read", State.ONE_SIDE),
+                             ("FR › D (Set Data Source)", "(no such applet)", "set", State.ONE_SIDE)]
+    assert ws.plans_read(0) == (1, 1) and ws.usage_complete()
+    summary = ws.usage_summary(row, ws.usage(row))
+    assert summary[:2] == ["acme-0: 2 applets in 1 plans", "acme-1: 3 applets in 1 plans"]
+    ws.sides[1].plans["p1"].entries.pop("g-A")
+    assert ws.usage(row)[0][2:] == ("not read yet", State.NEUTRAL) and not ws.usage_complete()
+    assert "only 0 of 1 plans read" in " ".join(ws.usage_summary(row, ws.usage(row)))
+
 
 def test_saved_settings_are_used_only_for_the_same_applet(tmp_path, monkeypatch):
     monkeypatch.setattr(inventory, "EXPORTS", tmp_path)
