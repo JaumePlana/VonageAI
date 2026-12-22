@@ -19,7 +19,7 @@ from vccflow.ui import inventory, texts, theme
 from vccflow.ui.connection import NewConnection
 from vccflow.ui.inventory import PLANS
 from vccflow.ui.model import PairModel, PanelTree
-from vccflow.ui.rows import APPLET, CONTAINER, ITEM, PLAN, USAGE, Row, Side, State, Workspace
+from vccflow.ui.rows import APPLET, CONTAINER, ITEM, PLAN, PROPERTY_LISTS, USAGE, Row, Side, State, Workspace
 from vccflow.ui.worker import ALL, OPEN, SELECTED, Job, Worker
 
 ADD = object()  # the entry of the account list that adds one
@@ -334,7 +334,7 @@ class MainWindow(QMainWindow):
         """Ask for whatever is open in the tree and has not been read."""
         for c in self.ws.root.children:
             loaded = any(c.container in s.lists for s in self.ws.sides)
-            if c.expanded or loaded or self.everything or (self.usage and c.container == PLANS):
+            if c.expanded or loaded or self.everything or (self.usage and c.container in PROPERTY_LISTS):
                 self._need_list(c.container, OPEN if c.expanded or loaded else ALL)
             self.ws.settle(c)
             for plan in c.children:
@@ -391,6 +391,8 @@ class MainWindow(QMainWindow):
             self.model.reading.discard((side, job.key))
             s.lists[job.key] = result
             self.rebuild(job.key)
+            if self._showing_usage():
+                self.selected(read=False)
         elif job.kind == "applets":
             self.model.reading.discard((side, job.plan))
             s.plans[job.plan] = result
@@ -635,7 +637,8 @@ class MainWindow(QMainWindow):
     def read_for_usage(self) -> None:
         """Every applet of every plan of both accounts, for the usage of data sources and Custom Configurations."""
         self.usage = True
-        self._need_list(PLANS, ALL)
+        for key in PROPERTY_LISTS:
+            self._need_list(key, ALL)
         for plan in self.ws.container(PLANS).children:
             self._need_plan(plan, ALL)
         self.selected(read=False)

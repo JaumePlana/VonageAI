@@ -27,6 +27,9 @@ class State(Enum):
 
 # What the usage of an item of these lists is made of: see inventory.uses().
 USAGE = {"data-sources": ("set", "read"), "custom-configurations": ("config",)}
+# Lists whose items have properties: each sets a data source by its key.
+PROPERTY_LISTS = ("plans", "mappings", "destinations")
+PROPERTY = f"{texts.F_PROPERTY} "
 ROOT, CONTAINER, ITEM, PLAN, APPLET, FOLDER = "root", "container", "item", "plan", "applet", "folder"
 _ids = itertools.count(1)
 
@@ -291,7 +294,7 @@ class Workspace:
         """(plan › applet (type), how the left one uses it, how the right one, state), for an item of USAGE."""
         kinds = USAGE[row.container]
         names = {it.name.lower() for it in row.items if it}
-        out = []
+        out = self._property_usage(names) if "set" in kinds else []
         for plan in self.container(PLANS).children:
             for applet in plan.children:
                 roles = [None if not applet.items[i] else self._uses(applet, i, names, kinds) for i in (0, 1)]
@@ -319,6 +322,34 @@ class Workspace:
                 out.append((f"{plan_name} › {it.name} ({it.hint})", *cells, state))
         return sorted(out, key=lambda r: r[0].lower())
 
+    def _property_usage(self, names: set[str]) -> list[tuple[str, str, str, State]]:
+        """A property of a plan, a mapping or a destination sets the data source of its key (user, 2026-12-22)."""
+        out = []
+        for key in PROPERTY_LISTS:
+            for row in self.container(key).below():
+                if row.kind not in (ITEM, PLAN):
+                    continue
+                cells, uses = [], []
+                for i, it in enumerate(row.items):
+                    found = it is not None and any(
+                        k.startswith(PROPERTY) and k[len(PROPERTY):].lower() in names for k in it.data)
+                    uses.append(found)
+                    cells.append(texts.USE_PROPERTY if found else texts.USE_NO_ITEM if it is None and
+                                 self.sides[i].account and key in self.sides[i].lists else "")
+                if not any(uses):
+                    continue
+                state = State.NEUTRAL
+                if all(s.account and key in s.lists for s in self.sides) and uses[0] != uses[1]:
+                    state = State.ONE_SIDE
+                it = row.items[0] or row.items[1]
+                out.append((f"{texts.CONTAINERS[key]} › {it.label or it.name}", *cells, state))
+        return out
+
+    def lists_missing(self, side: int) -> list[str]:
+        """The lists with properties the usage needs that have not been read (nor failed)."""
+        s = self.sides[side]
+        return [k for k in PROPERTY_LISTS if s.account and k not in s.lists and k not in s.errors]
+
     def usage_summary(self, row: Row, rows: list[tuple[str, str, str, State]]) -> list[str]:
         lines = []
         for i, s in enumerate(self.sides):
@@ -328,6 +359,8 @@ class Workspace:
             used = [r for r in rows if r[1 + i] and r[1 + i] not in (texts.USE_NOT_READ, texts.USE_NO_PLAN,
                                                                          texts.USE_NO_APPLET)]
             lines.append(texts.USAGE_COUNT.format(s.account, len(used), len({r[0].split(" › ")[0] for r in used})))
+            if missing := self.lists_missing(i):
+                lines.append(texts.USAGE_NO_LISTS.format(s.account, ", ".join(texts.CONTAINERS[k] for k in missing)))
             if read is None:
                 lines.append(texts.USAGE_NO_PLANS.format(s.account))
             elif read[0] < read[1]:
@@ -343,7 +376,8 @@ class Workspace:
         return lines
 
     def usage_complete(self) -> bool:
-        return all(not s.account or (r := self.plans_read(i)) and r[0] == r[1] for i, s in enumerate(self.sides))
+        return all(not s.account or (r := self.plans_read(i)) and r[0] == r[1] and not self.lists_missing(i)
+                   for i, s in enumerate(self.sides))
 
     # --- details ---
 

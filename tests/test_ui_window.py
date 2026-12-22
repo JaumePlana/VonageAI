@@ -323,7 +323,7 @@ def test_a_panel_without_account_is_blank_and_gets_its_arrows_with_it(app, windo
 
 
 def test_usage_of_a_data_source_reads_every_plan(app, window, monkeypatch):
-    monkeypatch.setattr(FakeAccount, "load", lambda self, key: [Item("Team")] if key == "data-sources"
+    monkeypatch.setattr(FakeAccount, "load", lambda self, key: [Item("Team")] if key == "data-sources" else [] if key != "plans"
                         else [Item(n, f"{self.name}/{n}") for n in self.PLANS[self.name]])
     connect(app, window)
     sources = window.ws.container("data-sources")

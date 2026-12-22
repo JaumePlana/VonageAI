@@ -33,9 +33,12 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from vccflow.auth import AuthError, TokenProvider
 from vccflow.config import load_account
+from vccflow.manager import ManagerClient, ManagerError
 from vccflow.export import DC_SUB_NOT_CONFIG
 from vccflow.portal import PortalClient, PortalError, SessionExpired
+from vccflow.portal_token import PortalTokenProvider
 
 
 def now() -> str:
@@ -179,6 +182,29 @@ def empty(folder: Path) -> None:
         shutil.rmtree(f) if f.is_dir() else f.unlink()
 
 
+def read_properties(account) -> list[dict]:
+    """The properties of the account's plans, mappings and destinations: {"kind", "name", "key", "value"}.
+    Each sets a data source by its key (user, 2026-12-22). From the Interaction Manager, with the API
+    credentials, or with the portal login where they lack the scope."""
+    def read(client: ManagerClient) -> list[dict]:
+        out = []
+        for kind, things in (("Interaction Plan", client.list_plans()), ("Mapping", client.list_mappings()),
+                             *((f"Destination ({c})", d) for c, d in client.list_destinations().items() if d)):
+            for t in things:
+                for p in t.get("interactionProperties") or []:
+                    out.append({"kind": kind, "name": t.get("name") or t.get("address") or "",
+                                "key": p.get("key"), "value": p.get("value")})
+        return out
+
+    if account.has_api_credentials:
+        try:
+            return read(ManagerClient(TokenProvider(account)))
+        except (AuthError, ManagerError) as e:
+            if "invalid_scope" not in str(e) and getattr(e, "status", None) != 403:
+                raise
+    return read(ManagerClient(PortalTokenProvider(account)))
+
+
 def scan_finished(folder: Path) -> bool:
     try:
         return bool(json.loads((folder / "manifest.json").read_text(encoding="utf-8")).get("finished"))
@@ -207,6 +233,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("account")
     ap.add_argument("--fresh", action="store_true", help="start over, keeping a complete previous scan in applet-scan-previous")
+    ap.add_argument("--properties", action="store_true",
+                    help="only read the properties of plans, mappings and destinations into the scan")
     ap.add_argument("--compact", action="store_true",
                     help="offline: remove the editor catalogs from scans saved before they were left out")
     args = ap.parse_args()
@@ -219,6 +247,14 @@ def main() -> int:
     load_dotenv(".env")
     account = load_account(args.account, Path("accounts.toml"))
     out = Path("exports") / args.account / "applet-scan"
+    if args.properties:
+        manifest_file = out / "manifest.json"
+        manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+        manifest["properties"] = read_properties(account)
+        manifest["propertiesRead"] = now()
+        write_json(manifest_file, manifest)
+        print(f"DONE: {len(manifest['properties'])} properties of plans, mappings and destinations saved")
+        return 0
     out.mkdir(parents=True, exist_ok=True)
     if args.fresh:
         keep_previous(out)
@@ -256,6 +292,8 @@ def main() -> int:
         note = f", {bad} unreadable" if bad else ""
         print(f"[{i}/{len(plans)}] {plan['interactionPlanName']}: {len(applets)} applets{note}", flush=True)
 
+    manifest["properties"] = read_properties(account)
+    manifest["propertiesRead"] = now()
     manifest["finished"] = now()
     manifest_file.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"DONE: {len(plans)} plans saved in {out}" + (f", {unreadable} unreadable applets" if unreadable else ""))

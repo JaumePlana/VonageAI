@@ -6,7 +6,8 @@ Usage (from the project root):
     python ds_usage.py <account> --all                one line per data source: set/read counts
 
 Roles:
-  SET   the applet writes the data source: Set Data Source key, Data Connector response
+  SET   a property of an Interaction Plan, a Mapping or a Destination (by its key; a $(x) in its
+        value is not replaced, so it reads nothing), or the applet writes the data source: Set Data Source key, Data Connector response
         mapping or web service <Destination>, Collect Input target, Virtual Assistant output.
   READ  the applet uses its value: $(name) anywhere, Data Router condition, Announcer or Menu
         data source, Salesforce match or field value.
@@ -115,6 +116,8 @@ def references(applet: dict) -> list[dict]:
     for i, ds in enumerate(props.get("DataSources") or []):
         add(ds.get("Key"), "SET", f"= {ds.get('Value')!r}", f"state.appletProperties.DataSources[{i}].Key")
     for g, tg in enumerate(model.get("TemplateGroups") or []):
+        if tg.get("Name"):  # Vonage's ready-made templates (Slack, Call branding...): the editor's catalog,
+            continue        # the same in every Web Service Data Connector, not what the applet does
         for t, tpl in enumerate(tg.get("Templates") or []):
             for r, item in enumerate(tpl.get("ResponseDataSources") or []):
                 add(item.get("Item1"), "SET", f"Data Connector response ({item.get('Item2')})",
@@ -285,6 +288,22 @@ def main() -> int:
                 spellings[key].add(r["name"])
                 rows[key].append({**r, "plan": pn, "applet": a["listing"]["name"],
                                   "type": a["listing"]["appletType"], "from": prev, "next": nxt})
+
+    properties = manifest.get("properties")
+    if properties is None:
+        print("PROPERTIES: not in the scan (plans, mappings, destinations): run scan_applets.py "
+              f"{args.account} --properties")
+    else:
+        print(f"PROPERTIES: {len(properties)} of plans, mappings and destinations, read {manifest.get('propertiesRead')}")
+    for p in properties or []:
+        if not isinstance(p.get("key"), str) or not (args.all or match(p["key"])):
+            continue
+        key = p["key"].lower()
+        spellings[key].add(p["key"])
+        value = "(secret, not shown)" if SECRET.search(p["key"]) else repr(p.get("value"))
+        rows[key].append({"name": p["key"], "role": "SET", "plan": f"{p['kind']}: {p['name']}", "applet": "(properties)",
+                          "type": f"{p['kind']} property", "detail": f"property = {value} (a $(...) in it is not "
+                          "replaced: it reads nothing)", "paths": [], "from": [], "next": []})
 
     if args.all:
         print("\nDATA SOURCE | set by applets | read by applets | plans")

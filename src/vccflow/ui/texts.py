@@ -129,6 +129,9 @@ TITLE_TIP = "Click to go to this item in the tree."
 # Usage of a data source or a Custom Configuration
 USE = {"set": "set", "read": "read", "config": "read"}
 USE_NOT_READ = "not read yet"
+USE_PROPERTY = "set (property)"
+USE_NO_ITEM = "(not in this account)"
+USAGE_NO_LISTS = "{}: not read yet: {}."
 USE_NO_PLAN = "(no such plan)"
 USE_NO_APPLET = "(no such applet)"
 USAGE = "Usage"

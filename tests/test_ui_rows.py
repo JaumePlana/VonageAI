@@ -260,6 +260,8 @@ def test_usage_of_a_data_source_in_both_accounts():
     ws, _ = plans(left, right)
     ws.sides[0].lists["data-sources"] = [Item("Team")]
     ws.sides[1].lists["data-sources"] = [Item("TEAM")]
+    for side in ws.sides:
+        side.lists.update(mappings=[], destinations=[])
     row = show(ws, "data-sources").children[0]
     assert ws.usage(row) == [("FR › A (Set Data Source)", "set", "set", State.NEUTRAL),
                              ("FR › B (Set Data Source)", "read", "", State.ONE_SIDE),
@@ -271,6 +273,23 @@ def test_usage_of_a_data_source_in_both_accounts():
     ws.sides[1].plans["p1"].entries.pop("g-A")
     assert ws.usage(row)[0][2:] == ("not read yet", State.NEUTRAL) and not ws.usage_complete()
     assert "only 0 of 1 plans read" in " ".join(ws.usage_summary(row, ws.usage(row)))
+
+
+def test_a_property_of_a_plan_mapping_or_destination_sets_a_data_source():
+    ws, _ = plans(plan_data(), plan_data())
+    ws.sides[0].lists["mappings"] = [Item("M", "m0", data={"Property team": "$(other)"}), Item("N", "n0")]
+    ws.sides[1].lists["mappings"] = [Item("M", "m1")]
+    for side in ws.sides:
+        side.lists["destinations"] = []
+        side.lists["data-sources"] = [Item("Team"), Item("other")]
+    for key in ("mappings", "destinations"):
+        show(ws, key)
+    other, team = show(ws, "data-sources").children
+    assert ws.usage(team) == [("Mappings › M", "set (property)", "", State.ONE_SIDE)]
+    assert ws.usage(other) == []  # $(other) in a property's value is the text itself: it reads nothing
+    assert ws.usage_complete()
+    ws.sides[1].lists.pop("destinations")
+    assert not ws.usage_complete() and "not read yet: Destinations" in " ".join(ws.usage_summary(team, []))
 
 
 def test_saved_settings_are_used_only_for_the_same_applet(tmp_path, monkeypatch):
