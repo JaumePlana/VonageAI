@@ -11,7 +11,7 @@ pytest.importorskip("PySide6")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QSettings, Qt  # noqa: E402
-from PySide6.QtGui import QColor  # noqa: E402
+from PySide6.QtGui import QColor, QContextMenuEvent, QKeySequence  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
@@ -335,12 +335,30 @@ def test_usage_of_a_data_source_reads_every_plan(app, window, monkeypatch):
     idle(app, window)
     table = window.details.table
     got = [tuple(table.item(r, c).text() for c in range(3)) for r in range(table.rowCount())]
-    assert got == [("FR › A (Set Data Source)", "set", "set"), ("FR › B (Set Data Source)", "set", "set"),
-                   ("FR › C (Set Data Source)", "(no such applet)", "set"),
-                   ("Only test › Z (Set Data Source)", "set", "(no such plan)")]
+    assert got == [("Interaction Plans / FR / A (Set Data Source)", "set", "set"), ("Interaction Plans / FR / B (Set Data Source)", "set", "set"),
+                   ("Interaction Plans / FR / C (Set Data Source)", "(no such applet)", "set"),
+                   ("Interaction Plans / Only test / Z (Set Data Source)", "set", "(no such plan)")]
     assert not window.details.read_all.isVisible() and not window.usage
     assert ("acme-test", "acme-test/Only test", "Z") in FakeAccount.calls  # also the plan one account has
-    assert table.horizontalHeaderItem(0).text() == "Applet"
+    assert table.horizontalHeaderItem(0).text() == "Where"
+    # A click on where it is goes there; right click: copy it, or go there.
+    QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=table.visualItemRect(table.item(3, 0)).center())
+    app.processEvents()
+    assert window.current() is child(child(window.ws.container("plans"), "Only test"), "Z")
+    assert window.details.title.text().startswith("<b>Interaction Plans / Only test / Z</b>")
+    window.panels[0].tree.setCurrentIndex(window.model.index_of(sources.children[0]))
+    app.processEvents()
+    table.setCurrentCell(1, 2)
+    QTest.keySequence(table, QKeySequence.StandardKey.Copy)
+    assert QApplication.clipboard().text() == "set"
+    table.selectRow(1)
+    window.details.copy_cells()
+    assert QApplication.clipboard().text() == "Interaction Plans / FR / B (Set Data Source)\tset\tset"
+    menus = []
+    window.details.show_menu = lambda menu, at: menus.append([(x.text(), x.isEnabled()) for x in menu.actions()])
+    window.details._table_menu(table.visualItemRect(table.item(0, 1)).center())
+    window.details.title.contextMenuEvent(QContextMenuEvent(QContextMenuEvent.Reason.Mouse, QPoint(1, 1), QPoint(1, 1)))
+    assert menus == [[("&Copy", True), ("&Go to it in the tree", True)]] * 2
 
 
 def test_a_new_connection(app, window, monkeypatch):

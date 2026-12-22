@@ -8,9 +8,10 @@ from typing import Any, Callable
 
 from dotenv import find_dotenv
 from PySide6.QtCore import QEvent, QSettings, Qt, Signal
-from PySide6.QtGui import QAction, QActionGroup, QBrush, QKeySequence, QMouseEvent
+from PySide6.QtGui import (QAction, QActionGroup, QBrush, QKeySequence, QMouseEvent, QShortcut,
+                           QTextDocumentFragment)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QHBoxLayout, QHeaderView, QLabel, QMainWindow,
-                               QMessageBox, QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTextBrowser,
+                               QMenu, QMessageBox, QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTextBrowser,
                                QVBoxLayout, QWidget)
 
 from vccflow.config import load_accounts_file
@@ -87,18 +88,29 @@ class Title(QLabel):
     """The selected item's name: a click goes back to it in the tree. Its text can still be selected and copied."""
 
     clicked = Signal()
+    menu = Signal(object)  # where, on the screen
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         super().mouseReleaseEvent(event)
         if event.button() == Qt.MouseButton.LeftButton and not self.hasSelectedText():
             self.clicked.emit()
 
+    def contextMenuEvent(self, event: Any) -> None:
+        self.menu.emit(event.globalPos())
+
+    def plain(self) -> str:
+        return self.selectedText() or QTextDocumentFragment.fromHtml(self.text()).toPlainText()
+
 
 class Details(QWidget):
     """The selected item: what differs, and its settings in both accounts."""
 
+    go = Signal(object)  # a row of the tree to go to; None: the selected item
+
     def __init__(self) -> None:
         super().__init__()
+        self.targets: list[Any] = []  # per row of the table, the row of the tree it is about, if any
+        self.show_menu: Callable[[QMenu, Any], Any] = lambda menu, at: menu.exec(at)
         self.title = Title(texts.DETAILS_EMPTY)
         self.title.setToolTip(texts.TITLE_TIP)
         self.title.setWordWrap(True)
@@ -113,6 +125,12 @@ class Details(QWidget):
         self.table.setWordWrap(True)
         self.table.setAlternatingRowColors(True)
         self.table.setPalette(theme.with_stripes())
+        self.table.cellClicked.connect(self._clicked)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._table_menu)
+        self.title.menu.connect(self._title_menu)
+        copy = QShortcut(QKeySequence.StandardKey.Copy, self.table, context=Qt.ShortcutContext.WidgetShortcut)
+        copy.activated.connect(self.copy_cells)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         box = QVBoxLayout(self)
@@ -125,7 +143,8 @@ class Details(QWidget):
 
     def show_item(self, title: str, findings: str, accounts: list[str | None],
                   rows: list[tuple[str, str, str, State]], setting: str = texts.SETTING,
-                  read_all: bool = False) -> None:
+                  read_all: bool = False, targets: list[Any] | None = None) -> None:
+        self.targets = list(targets or [])
         self.title.setText(title)
         self.read_all.setVisible(read_all)
         self.findings.setVisible(bool(findings))
@@ -142,8 +161,48 @@ class Details(QWidget):
                 if state in theme.MARKED:
                     cell.setForeground(QBrush(theme.colour(state)))
                     cell.setBackground(QBrush(theme.marked(state)))
+                if not c and self._target(r) is not None:
+                    font = cell.font()
+                    font.setUnderline(True)
+                    cell.setFont(font)
+                    cell.setToolTip(texts.GO_TIP)
                 self.table.setItem(r, c, cell)
         self.table.resizeRowsToContents()
+
+    def _target(self, r: int) -> Any:
+        return self.targets[r] if 0 <= r < len(self.targets) else None
+
+    def _clicked(self, r: int, c: int) -> None:
+        if c == 0 and self._target(r) is not None:
+            self.go.emit(self._target(r))
+
+    def copy_cells(self) -> None:
+        """The selected cells as text: tabs between columns, a line per row."""
+        cells = sorted((i.row(), i.column(), i.text()) for i in self.table.selectedItems())
+        rows: dict[int, list[str]] = {}
+        for r, _, text in cells:
+            rows.setdefault(r, []).append(text)
+        QApplication.clipboard().setText("\n".join("\t".join(t) for t in rows.values()))
+
+    def _menu(self, at: Any, copy: Callable[[], None], target: Any, enabled: bool) -> None:
+        menu = QMenu(self)
+        menu.addAction(texts.COPY, QKeySequence.StandardKey.Copy, copy)
+        go = menu.addAction(texts.GO_TO, lambda: self.go.emit(target))
+        go.setEnabled(enabled)
+        self.show_menu(menu, at)
+
+    def _table_menu(self, pos: Any) -> None:
+        cell = self.table.itemAt(pos)
+        if cell is None:
+            return
+        if not cell.isSelected():
+            self.table.setCurrentItem(cell)
+        target = self._target(cell.row())
+        self._menu(self.table.viewport().mapToGlobal(pos), self.copy_cells, target, target is not None)
+
+    def _title_menu(self, at: Any) -> None:
+        self._menu(at, lambda: QApplication.clipboard().setText(self.title.plain()), None,
+                   self.title.text() != texts.DETAILS_EMPTY)
 
 
 class MainWindow(QMainWindow):
@@ -235,6 +294,7 @@ class MainWindow(QMainWindow):
             this.collapsed.connect(lambda i, o=other: self._opened(i, o, False))
             this.verticalScrollBar().valueChanged.connect(other.verticalScrollBar().setValue)
         self.details.title.clicked.connect(self.go_to_selected)
+        self.details.go.connect(lambda row: self.go_to(row) if row is not None else self.go_to_selected())
         self.details.read_all.clicked.connect(self.read_for_usage)
         for side, p in enumerate(self.panels):
             p.choice.activated.connect(lambda _i, s=side: self.choose(s))
@@ -530,7 +590,10 @@ class MainWindow(QMainWindow):
 
     def go_to_selected(self) -> None:
         """Bring the selected item into view again, opening what it is in, with the keyboard on it."""
-        row = self.current()
+        self.go_to(self.current())
+
+    def go_to(self, row: Row | None) -> None:
+        """Select a row of the tree and bring it into view, opening what it is in, with the keyboard on it."""
         if row is None:
             return
         # The panel that has the item; the one last used if both do.
@@ -560,12 +623,14 @@ class MainWindow(QMainWindow):
         kind = f" ({html.escape(row.items[side].hint)})" if row.kind == APPLET else ""
         title = f"<b>{html.escape(self.model.path(row, side))}</b>{kind} — {html.escape(self.model.state_text(row))}"
         if row.kind == ITEM and row.container in USAGE:
-            rows = self.ws.usage(row)
+            targets: list[Row] = []
+            rows = self.ws.usage(row, targets)
             summary = "<b>" + texts.USAGE + "</b><ul style='margin:0'>" + "".join(
                 f"<li>{html.escape(x)}</li>" for x in self.ws.usage_summary(row, rows)) + "</ul>"
             busy = self.usage and any(w and w.pending() for w in self.workers)
-            self.details.show_item(title, self._findings(row) + summary, accounts, rows, texts.APPLET,
-                                   read_all=not busy and not self.ws.usage_complete() and any(self.workers))
+            self.details.show_item(title, self._findings(row) + summary, accounts, rows, texts.WHERE,
+                                   read_all=not busy and not self.ws.usage_complete() and any(self.workers),
+                                   targets=targets)
             return
         rows = self.ws.details(row)
         if row.kind == APPLET and any(it and self.ws.entry(row, i) is None and self._reading_applet(row, i)

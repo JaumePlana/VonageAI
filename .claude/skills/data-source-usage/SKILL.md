@@ -49,15 +49,9 @@ Run it in the background: a large account takes 15 minutes or more. Tell the use
 - `NOT FOUND` also says whether the name exists in the account's data source list (unused by the plans) or not at all (probably misspelt). Without `dataSources` in the manifest it can't tell: run `scan_applets.py <account> --compact` once.
 - Use the script's rows and counts exactly. Don't recount or estimate.
 
-**OTHER rows** need a judgement from the field name. Known fields:
+**Fields classified like the app and the export** (not OTHER): ACD dynamic audio (`…Dynamic`) and `ObjectPopDataSource` are READ; Skill Tagger dynamic skills (`DynamicSkills[].Name`), `AgentIdDataSource`, `LoggedInTimeoutDataSource` and `LoggedOutTimeoutDataSource` are READ; Bot Connector `AgentForce_*DataSourceName` are SET (VCC creates them on save).
 
-| Applet | Field | Meaning |
-|---|---|---|
-| Skill Tagger | `AgentIdDataSource` | reads the agent ID from it (consumed) |
-| Skill Tagger | `LoggedInTimeoutDataSource`, `LoggedOutTimeoutDataSource` | probably reads the timeout from it (consumed) |
-| Bot Connector | `AgentForce_*DataSourceName` | probably the bot writes into it (initialized) |
-
-For any other field, say what the field name suggests and that it isn't confirmed. Never treat an OTHER row as proof either way.
+**OTHER rows** need a judgement from the field name. For any other field, say what the field name suggests and that it isn't confirmed. Never treat an OTHER row as proof either way.
 
 **Other data sources the setters copy.** When a SET value is `$(another)`, the value comes from that data source. Say so, and offer to trace that one too. Don't trace it unasked.
 

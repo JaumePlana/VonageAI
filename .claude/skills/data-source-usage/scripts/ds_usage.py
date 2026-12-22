@@ -31,7 +31,8 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-from vccflow.export import data_sources_created
+from vccflow.export import BOT_DATA_SOURCES, SKILL_TAGGER_DATA_SOURCES, data_sources_created
+from vccflow.portal import ACD_DATA_SOURCES
 
 PLACEHOLDER = re.compile(r"\$\(([^)]+)\)")
 XML_DESTINATION = re.compile(r"<(?:Destination|ResponseCodeDestination)>([^<]+)</")
@@ -49,6 +50,14 @@ APPLET_LABEL = re.compile(r"^(.*) \([^()]*\)$")  # "Name (Applet Type)" in next-
 # Set Data Source that vccflow import-plan keeps so that data sources the plan needs exist in the
 # account (VCC lists a data source only while some applet sets it). Nothing leads to it, it never
 # runs. The older name was used briefly on 2026-11-13.
+# Fields that name a data source, by applet type, as vccflow's export reads them (export.data_sources_used /
+# data_sources_created): the app's usage and this script agree (2026-12-22).
+NAMED_FIELDS = {
+    "ACD": ("READ", re.compile(rf"(^|\.)({'|'.join(ACD_DATA_SOURCES)})$"), "ACD {}"),
+    "Skill Tagger": ("READ", re.compile(rf"(^|\.)(DynamicSkills\[\d+\]\.Name|{'|'.join(SKILL_TAGGER_DATA_SOURCES)})$"),
+                     "Skill Tagger {}"),
+    "Bot Connector": ("SET", re.compile(rf"(^|\.)({'|'.join(BOT_DATA_SOURCES)})$"), "Bot Connector {}"),
+}
 AUX_APPLETS = {"zz vccflow aux data sources", "zz vccflow data sources"}
 
 
@@ -135,6 +144,12 @@ def references(applet: dict) -> list[dict]:
         add(rule.get("LeftHandDataSource"), "READ",
             f"Data Router: {rule.get('OperatorType')} {right!r} -> {rule.get('RouteToApplet')}",
             f"form.RoutingRules[{i}].LeftHandDataSource")
+    named = NAMED_FIELDS.get(applet["listing"].get("appletType"))
+    if named:
+        role, pattern, what = named
+        for path, v in walk(body):
+            if isinstance(v, str) and not DROPDOWNS.search(path) and pattern.search(path):
+                add(v, role, what.format(re.sub(r"\[\d+\]", "", field(path))), path)
     crm = model.get("CrmRetrievalViewModel") or {}
     add(crm.get("MatchDataSource"), "READ", "Salesforce match value", "dc.model.CrmRetrievalViewModel.MatchDataSource")
     for i, p in enumerate((model.get("CrmCreationViewModel") or {}).get("CrmObjectParameters") or []):

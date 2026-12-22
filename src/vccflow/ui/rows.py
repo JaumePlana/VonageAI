@@ -30,6 +30,19 @@ USAGE = {"data-sources": ("set", "read"), "custom-configurations": ("config",)}
 # Lists whose items have properties: each sets a data source by its key.
 PROPERTY_LISTS = ("plans", "mappings", "destinations")
 PROPERTY = f"{texts.F_PROPERTY} "
+PATH = " / "  # as the title of the details
+
+
+def where(row: "Row") -> str:
+    """Where the row is in the tree: "Interaction Plans / FR Hotline Voice / Announcer Emergency"."""
+    parts = []
+    while row is not None and row.kind != ROOT:
+        it = row.items[0] or row.items[1]
+        parts.insert(0, texts.CONTAINERS[row.container] if row.kind == CONTAINER else it.label or it.name or texts.NO_NAME)
+        row = row.parent
+    return PATH.join(parts)
+
+
 ROOT, CONTAINER, ITEM, PLAN, APPLET, FOLDER = "root", "container", "item", "plan", "applet", "folder"
 _ids = itertools.count(1)
 
@@ -290,11 +303,12 @@ class Workspace:
         used = found.get("uses") or {}
         return [k for k in kinds if any(n.lower() in names for n in used.get(k, ()))]
 
-    def usage(self, row: Row) -> list[tuple[str, str, str, State]]:
-        """(plan › applet (type), how the left one uses it, how the right one, state), for an item of USAGE."""
+    def usage(self, row: Row, targets: list[Row] | None = None) -> list[tuple[str, str, str, State]]:
+        """(where in the tree, how the left one uses it, how the right one, state), for an item of USAGE, sorted
+        by where: a plan's own properties come just before its applets. targets gets the row of each, in order."""
         kinds = USAGE[row.container]
         names = {it.name.lower() for it in row.items if it}
-        out = self._property_usage(names) if "set" in kinds else []
+        found = self._property_usage(names) if "set" in kinds else []
         for plan in self.container(PLANS).children:
             for applet in plan.children:
                 roles = [None if not applet.items[i] else self._uses(applet, i, names, kinds) for i in (0, 1)]
@@ -318,11 +332,13 @@ class Workspace:
                     elif None not in roles and roles[0] != roles[1]:
                         state = State.DIFFERENT
                 it = applet.items[0] or applet.items[1]
-                plan_name = (plan.items[0] or plan.items[1]).name
-                out.append((f"{plan_name} › {it.name} ({it.hint})", *cells, state))
-        return sorted(out, key=lambda r: r[0].lower())
+                found.append(((f"{where(applet)} ({it.hint})", *cells, state), applet))
+        found.sort(key=lambda f: f[0][0].lower())
+        if targets is not None:
+            targets[:] = [t for _, t in found]
+        return [r for r, _ in found]
 
-    def _property_usage(self, names: set[str]) -> list[tuple[str, str, str, State]]:
+    def _property_usage(self, names: set[str]) -> list[tuple[tuple[str, str, str, State], Row]]:
         """A property of a plan, a mapping or a destination sets the data source of its key (user, 2026-12-22)."""
         out = []
         for key in PROPERTY_LISTS:
@@ -341,8 +357,7 @@ class Workspace:
                 state = State.NEUTRAL
                 if all(s.account and key in s.lists for s in self.sides) and uses[0] != uses[1]:
                     state = State.ONE_SIDE
-                it = row.items[0] or row.items[1]
-                out.append((f"{texts.CONTAINERS[key]} › {it.label or it.name}", *cells, state))
+                out.append(((where(row), *cells, state), row))
         return out
 
     def lists_missing(self, side: int) -> list[str]:
@@ -358,7 +373,8 @@ class Workspace:
             read = self.plans_read(i)
             used = [r for r in rows if r[1 + i] and r[1 + i] not in (texts.USE_NOT_READ, texts.USE_NO_PLAN,
                                                                          texts.USE_NO_APPLET)]
-            lines.append(texts.USAGE_COUNT.format(s.account, len(used), len({r[0].split(" › ")[0] for r in used})))
+            plans = {r[0].split(PATH)[1] for r in used if r[0].startswith(texts.CONTAINERS[PLANS] + PATH)}
+            lines.append(texts.USAGE_COUNT.format(s.account, len(used), len(plans)))
             if missing := self.lists_missing(i):
                 lines.append(texts.USAGE_NO_LISTS.format(s.account, ", ".join(texts.CONTAINERS[k] for k in missing)))
             if read is None:

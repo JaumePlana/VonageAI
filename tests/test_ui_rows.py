@@ -263,13 +263,13 @@ def test_usage_of_a_data_source_in_both_accounts():
     for side in ws.sides:
         side.lists.update(mappings=[], destinations=[])
     row = show(ws, "data-sources").children[0]
-    assert ws.usage(row) == [("FR › A (Set Data Source)", "set", "set", State.NEUTRAL),
-                             ("FR › B (Set Data Source)", "read", "", State.ONE_SIDE),
-                             ("FR › C (Set Data Source)", "", "read", State.ONE_SIDE),
-                             ("FR › D (Set Data Source)", "(no such applet)", "set", State.ONE_SIDE)]
+    assert ws.usage(row) == [("Interaction Plans / FR / A (Set Data Source)", "set", "set", State.NEUTRAL),
+                             ("Interaction Plans / FR / B (Set Data Source)", "read", "", State.ONE_SIDE),
+                             ("Interaction Plans / FR / C (Set Data Source)", "", "read", State.ONE_SIDE),
+                             ("Interaction Plans / FR / D (Set Data Source)", "(no such applet)", "set", State.ONE_SIDE)]
     assert ws.plans_read(0) == (1, 1) and ws.usage_complete()
     summary = ws.usage_summary(row, ws.usage(row))
-    assert summary[:2] == ["acme-0: 2 applets in 1 plans", "acme-1: 3 applets in 1 plans"]
+    assert summary[:2] == ["acme-0: used in 2 places, 1 of them plans", "acme-1: used in 3 places, 1 of them plans"]
     ws.sides[1].plans["p1"].entries.pop("g-A")
     assert ws.usage(row)[0][2:] == ("not read yet", State.NEUTRAL) and not ws.usage_complete()
     assert "only 0 of 1 plans read" in " ".join(ws.usage_summary(row, ws.usage(row)))
@@ -285,7 +285,7 @@ def test_a_property_of_a_plan_mapping_or_destination_sets_a_data_source():
     for key in ("mappings", "destinations"):
         show(ws, key)
     other, team = show(ws, "data-sources").children
-    assert ws.usage(team) == [("Mappings › M", "set (property)", "", State.ONE_SIDE)]
+    assert ws.usage(team) == [("Mappings / M", "set (property)", "", State.ONE_SIDE)]
     assert ws.usage(other) == []  # $(other) in a property's value is the text itself: it reads nothing
     assert ws.usage_complete()
     ws.sides[1].lists.pop("destinations")
