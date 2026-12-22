@@ -185,7 +185,7 @@ plan-to-visio look (user, 2026-12-11, two rounds), in `visio_write.py`:
 - New `list-custom-configurations` (alias `list-custom-configs`): Custom Configuration names (values are encrypted by Vonage, set on request). Live: JPlana has 3 (RTTSentiment…), Demo29 none.
 - Account-specific references compared by name (applets, schedules, target plans, presence states; audio storage paths dropped), for the applet types import-plan does not write. Live, read-only on Viessmann Test vs PROD: "CH Service B2C Voice" 0 differences (59 before), "DE Sales Voice" 460 (744 before), all real (see item 0).
 
-**Skills** (`.claude/skills/`): `/copy-interaction-plan`, `/add-applet-type`, `/outbound-clid-summary`, `/data-source-usage` (where data sources are set and read, across all plans; rescans and shows what changed since the previous scan).
+**Skills** (`.claude/skills/`): `/copy-interaction-plan`, `/add-applet-type`, `/outbound-clid-summary`, `/data-source-usage` (where data sources are set and read, across all plans; rescans and shows what changed since the previous scan), `/custom-configuration-usage` (where Custom Configurations, `#(Name)`, are read, across all plans, from the same scan; read only, Vonage sets them; 2026-12-22).
 
 **Rules that shape the code:**
 - Out of the usual scope (user, 2026-11-20): Schedule `scheduledHolidays` and IVR Slots (Data Connectors and other applets). Don't offer them as next steps; vccflow warns or refuses when it meets them.
