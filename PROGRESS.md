@@ -16,6 +16,8 @@ Goals and background: [CONTEXT.md](CONTEXT.md). Setup and usage: [README.md](REA
   - Edit menu: name the kind again, e.g. "Copy the plan to the right (…)", "Copy the group to the left (…)" (now "Copy to the right/left").
   - Plan copy wizard, step 1, into an existing plan with an initial applet: a checkbox "Set the source's initial applet", unchecked by default (today the source's is always set, and the checks say so).
   - Skill/group/schedule copy: an expired portal login (reading the target, or writing) offers to log in again and then goes on, as the plan wizard does (today it only shows the error).
+  - Copy audio files between the accounts' Audio Libraries.
+  - Details: link to the data source in the tree also from the data sources a Data Connector creates (Salesforce fields retrieved, Web Service destinations) and a Collect Input stores its digits in (today only Set Data Source, plans, mappings and destinations).
   - Toolbar: buttons for the menu's options, grouped as in the menu; "See differences" as a button that drops down its variants as icons. Icons to be designed by Claude, in the spirit of a compare tool's filter icons (own drawings, not copies of Beyond Compare's).
 
 
