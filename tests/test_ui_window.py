@@ -572,14 +572,14 @@ def test_copy_wizard_offers_a_new_plan_with_the_source_name(app):
     assert target.plans.item(0).text() == "New plan 'Only test'" and target.target() is None
     assert target.apply.isChecked() and not target.add.isVisible()  # a new plan gets the source's data sources
     assert target.table.item(0, 3).text() == "V"
-    assert target.settings.isChecked() and "Type: Advanced" in target.settings.toolTip()  # a new plan gets them
+    assert target.settings.isChecked() and "Interaction plan type: Advanced" in target.settings.toolTip()  # a new plan gets them
     wizard.next()
     assert wizard.job.settings == {"description": "Hotline", "appletRestrictionLevel": "Advanced"}
     wait(app, lambda: wizard.pages[1].report is not None)
     assert wizard.pages[1].isComplete() and engine.calls[-1] == ("check", None)
     wizard.next()
     assert wizard.summary()[0] == "Create the plan 'Only test' in b."
-    assert "The source plan's settings are applied: Description: Hotline; Type: Advanced" in wizard.summary()
+    assert "The source plan's settings are applied: Description: Hotline; Interaction plan type: Advanced" in wizard.summary()
     wizard.close()
 
 
@@ -643,3 +643,47 @@ def test_f5_on_a_data_source_reads_the_plans_data_sources_again(app, window, mon
     idle(app, window)
     after = [FakeAccount.calls.count(("acme-test", k)) for k in ("plans", "data-sources", "mappings")]
     assert after == [before[0] + 1, before[1] + 1, before[2]]  # the mappings had not been read: not now either
+
+
+def test_a_plan_data_source_goes_to_the_data_source(app, window, monkeypatch):
+    load = FakeAccount.load
+    monkeypatch.setattr(FakeAccount, "load", lambda self, key: (self.calls.append((self.name, key)) or [Item("Log")])
+                        if key == "data-sources" else [Item(n, f"{self.name}/{n}", data={"Property log": "1"})
+                                                       for n in self.PLANS[self.name]] if key == "plans" else load(self, key))
+    connect(app, window)
+    window._need_list("plans", 0)
+    idle(app, window)
+    window.go_to(plans_row(window, "FR"))
+    idle(app, window)
+    table = window.details.table
+    r = next(r for r in range(table.rowCount()) if table.item(r, 0).text() == "Property log")
+    assert table.item(r, 0).font().underline()
+    QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=table.visualItemRect(table.item(r, 0)).center())
+    app.processEvents()
+    assert window.current() is window.ws.container("data-sources").children[0]
+
+
+def test_copy_wizard_offers_to_log_in_when_the_session_expired(app):
+    from vccflow.config import Account
+    from vccflow.portal import SessionExpired
+    from vccflow.ui.copy_wizard import CopyWizard
+
+    engine = FakeEngine({"target_applets": [], "skills": []})
+    expired = [True]
+    check = engine.check
+
+    def checking(job, log):
+        if expired[0]:
+            raise SessionExpired("Portal session for 'b' has expired. Run: vccflow login -a b")
+        return check(job, log)
+    engine.check = checking
+    wizard = CopyWizard(Account(name="a", region="emea"), Item("FR", "s-id"), Account(name="b", region="emea"),
+                        [], engine=engine)
+    logins = []
+    wizard.ask_login = lambda name: logins.append(name) or True
+    wizard.log_in = lambda account: expired.__setitem__(0, False)
+    wizard.show()
+    wizard.next()
+    wait(app, lambda: wizard.pages[1].report is not None)  # logged in, then checked again
+    assert logins == ["b"] and wizard.pages[1].isComplete()
+    wizard.close()

@@ -18,11 +18,12 @@ from typing import Any, Callable
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QMouseEvent, QTextDocumentFragment
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QHeaderView, QLabel, QListWidget,
-                               QListWidgetItem, QPlainTextEdit, QRadioButton, QTableWidget, QTableWidgetItem,
+                               QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QRadioButton, QTableWidget, QTableWidgetItem,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget, QWizard, QWizardPage)
 
 from vccflow import copying
 from vccflow.config import Account
+from vccflow.portal import SessionExpired
 from vccflow.ui import texts, theme
 from vccflow.ui.inventory import Item
 from vccflow.ui.rows import State
@@ -239,11 +240,16 @@ class CheckPage(QWizardPage):
         self.create = QTreeWidget()
         self.create.setHeaderLabels(texts.CW_CREATE_COLUMNS)
         self.create.header().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.login = QPushButton()  # when a portal login has expired (user, 2026-12-23)
+        self.login.hide()
+        self.login.clicked.connect(self._login)
+        self.expired: Account | None = None
         self.confirm = QCheckBox()
         self.confirm.toggled.connect(lambda _on: self.completeChanged.emit())
         self.log = _log_box()
         box = QVBoxLayout(self)
         box.addWidget(self.state)
+        box.addWidget(self.login, 0, Qt.AlignmentFlag.AlignLeft)
         box.addWidget(self.create, 1)
         box.addWidget(self.confirm)
         box.addWidget(self.log, 1)
@@ -257,6 +263,8 @@ class CheckPage(QWizardPage):
         self.create.hide()
         self.confirm.hide()
         self.confirm.setChecked(False)
+        self.login.hide()
+        self.expired = None
         self.state.setText(texts.CW_CHECKING)
         engine, exported = self.w.engine, job.folder is not None
 
@@ -274,7 +282,35 @@ class CheckPage(QWizardPage):
     def _failed(self, error: Exception) -> None:
         self.error = str(error) or type(error).__name__
         self.state.setText(_red(html.escape(texts.CW_CANNOT.format(self.error)).replace("\n", "<br>")))
+        if isinstance(error, SessionExpired):
+            # Which login: the account its message names (the source's is used first, for the export).
+            named = [a for a in (self.w.source, self.w.target) if f"'{a.name}'" in self.error]
+            self.expired = named[0] if named else self.w.target
+            self.login.setText(texts.CW_LOGIN_BUTTON.format(self.expired.name))
+            self.login.show()
+            if self.w.ask_login(self.expired.name):
+                self._login()
         self.completeChanged.emit()
+
+    def _login(self) -> None:
+        """Log in in the browser, then check again."""
+        account = self.expired
+        if account is None:
+            return
+        self.login.setEnabled(False)
+        self.state.setText(html.escape(texts.CW_LOGGING_IN.format(account.name)))
+        task = self.task = Task()
+
+        def done(_: Any) -> None:
+            self.login.setEnabled(True)
+            self.initializePage()
+
+        def failed(error: Exception) -> None:
+            self.login.setEnabled(True)
+            self.state.setText(_red(html.escape(texts.CW_LOGIN_FAILED.format(account.name, error))))
+        task.finished.connect(lambda r: done(r) if task is self.task else None)
+        task.failed.connect(lambda e: failed(e) if task is self.task else None)
+        task.start(lambda log: self.w.log_in(account))
 
     def _checked(self, report: dict) -> None:
         self.report = report
@@ -420,6 +456,16 @@ class CopyWizard(QWizard):
         self.pages = [TargetPage(self), CheckPage(self), SummaryPage(self), RunPage(self)]
         for p in self.pages:
             self.addPage(p)
+
+    def ask_login(self, name: str) -> bool:
+        """Whether to log in now; replaced by tests."""
+        return QMessageBox.question(self, texts.LOGIN_TITLE, texts.LOGIN_ASK.format(name)) == \
+            QMessageBox.StandardButton.Yes
+
+    def log_in(self, account: Account) -> None:
+        """The portal login in the browser, as the panels do; replaced by tests. Runs in a thread of its own."""
+        from vccflow.ui.worker import browser_login
+        browser_login(account)
 
     def initial_change(self, report: dict) -> str | None:
         """What happens to the target's initial applet."""

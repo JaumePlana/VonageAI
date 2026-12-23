@@ -21,7 +21,7 @@ from vccflow.ui.connection import NewConnection
 from vccflow.ui.copy_wizard import CopyWizard
 from vccflow.ui.inventory import PLANS
 from vccflow.ui.model import PairModel, PanelTree
-from vccflow.ui.rows import APPLET, CONTAINER, DATA_SOURCES, ITEM, PLAN, PROPERTY_LISTS, USAGE, Row, Side, State, Workspace
+from vccflow.ui.rows import APPLET, CONTAINER, DATA_SOURCES, ITEM, PLAN, PROPERTY, PROPERTY_LISTS, USAGE, Row, Side, State, Workspace
 from vccflow.ui.worker import ALL, OPEN, SELECTED, Job, Worker
 
 ADD = object()  # the entry of the account list that adds one
@@ -549,7 +549,7 @@ class MainWindow(QMainWindow):
             if plan.kind == PLAN and (plan.expanded or (self.everything and plan.both) or self.usage):
                 self._need_plan(plan, OPEN if plan.expanded else ALL)
         self._reselect(chosen, parent)
-        if key == DATA_SOURCES and chosen is not None and chosen.kind == APPLET:
+        if key == DATA_SOURCES and chosen is not None and (chosen.kind == APPLET or chosen.container in PROPERTY_LISTS):
             self.selected(read=False)  # its data sources can be gone to now
 
     def rebuild_plan(self, plan: Row) -> None:
@@ -653,9 +653,9 @@ class MainWindow(QMainWindow):
             return
         targets = []
         rows = self.ws.details(row, targets)
-        if any(k.startswith(settings.SOURCE) for k, *_ in rows) and not all(
+        if any(k.startswith((settings.SOURCE, PROPERTY)) for k, *_ in rows) and not all(
                 DATA_SOURCES in s.lists or DATA_SOURCES in s.errors for s, w in zip(self.ws.sides, self.workers) if w):
-            self._need_list(DATA_SOURCES, OPEN)  # for going from a Set Data Source to its data sources
+            self._need_list(DATA_SOURCES, OPEN)  # for going to the data sources it sets
         if row.kind == APPLET and any(it and self.ws.entry(row, i) is None and self._reading_applet(row, i)
                                       for i, it in enumerate(row.items)):
             title += f" · {texts.DETAILS_READING}"

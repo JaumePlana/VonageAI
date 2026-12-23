@@ -418,6 +418,10 @@ class Workspace:
             return out
         if row.kind not in (ITEM, PLAN):
             return []
+        if targets is not None and row.container in PROPERTY_LISTS:  # a data source set by the plan, mapping...
+            out = self.details(row)
+            targets += [self.data_source(k[len(PROPERTY):]) if k.startswith(PROPERTY) else None for k, *_ in out]
+            return out
         out = []
         for part in ("data", "info"):
             a, b = (getattr(i, part) if i else {} for i in row.items)

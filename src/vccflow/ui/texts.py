@@ -48,11 +48,11 @@ F_REPORTING_GROUP = "Reporting group"
 F_INITIAL_APPLET = "Initial applet"
 F_CLID = "Outbound CLID"
 F_CLID_NUMBER = "Outbound CLID number"
-F_ALLOW_TRANSFER = "Allow transfer"
-F_ALLOW_SCV_TRANSFER = "Allow SCV transfer"
-F_DTMF_TRANSFER = "DTMF transfer"
+F_ALLOW_TRANSFER = "Display in agent interface"  # allowTransfer; as VCC Admin labels them (user, 2026-12-23)
+F_ALLOW_SCV_TRANSFER = "Show in Salesforce Omni-Channel flows"
+F_DTMF_TRANSFER = "Allow DTMF transfer"
 F_NON_VOICE = "External non-voice processing"
-F_RESTRICTION = "Applet restriction level"
+F_RESTRICTION = "Interaction plan type"
 F_PLAN = "Interaction Plan"
 F_TO = "To address"
 F_FROM = "From address"
@@ -200,12 +200,18 @@ CW_LATER = {"skills": "The target account has no Skill Tagger yet: its skills ar
             "groups": "The target account has no ACD yet: its groups are checked during the copy."}
 CW_NEW_PLAN_NOTE = "'{}' is created with the source's name only: its settings and Outbound CLID are not copied."
 CW_NEW_PLAN_SETTINGS_NOTE = "'{}' is created with the source's name and settings; its Outbound CLID is not copied."
-CW_SETTINGS = "Apply the source plan's settings: description, reporting group, tags, DTMF, agent interface, Salesforce"
-CW_SETTINGS_NEW = CW_SETTINGS + ", and its type"
+CW_SETTINGS = ("Apply the source plan's settings: Description, Reporting Group, Tags, Allow DTMF transfer, Display in "
+               "agent interface, Show in Salesforce Omni-Channel flows")
+CW_SETTINGS_NEW = CW_SETTINGS + ", Interaction plan type"
 CW_SETTINGS_TIP = "The source plan's settings:\n{}"
-CW_SETTING_NAMES = {"description": "Description", "reportingGroup": "Reporting group", "tags": "Tags",
+# As VCC Admin labels them (user, 2026-12-23).
+CW_SETTING_NAMES = {"description": "Description", "reportingGroup": "Reporting Group", "tags": "Tags",
                     "enableDtmfTransfer": "Allow DTMF transfer", "allowTransfer": "Display in agent interface",
-                    "allowScvTransfer": "Show in Salesforce", "appletRestrictionLevel": "Type"}
+                    "allowScvTransfer": "Show in Salesforce Omni-Channel flows",
+                    "appletRestrictionLevel": "Interaction plan type"}
+CW_LOGIN_BUTTON = "Log in to {}…"
+CW_LOGGING_IN = "Logging in to {}: a browser window is open for it…"
+CW_LOGIN_FAILED = "The login to {} failed: {}"
 CW_SUM_SETTINGS = "The source plan's settings are applied: {}"
 CW_SUM_NO_SETTINGS = "The target plan's settings are left unchanged."
 CW_SF_FIELDS = ("Data Connector '{}': the target's Salesforce lacks {} of its {} fields of {}; it is copied without "

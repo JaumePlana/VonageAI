@@ -130,15 +130,18 @@ class Worker(QObject):
         return self._connection.read_applet(job.plan, applet, listing)
 
     def _login(self) -> None:
-        from playwright.sync_api import Error
-
-        from vccflow.portal_login import login_and_check
-
         # portal_account is how vccflow knows that the login is the right one: load_account asks for it.
-        account = load_account(self.name, self.config)
-        try:
-            login_and_check(account)
-        except Error as e:
-            if "distribution 'chrome' is not found" not in str(e):
-                raise RuntimeError(str(e).splitlines()[0]) from e  # e.g. the browser window was closed
-            login_and_check(account, "msedge")
+        browser_login(load_account(self.name, self.config))
+
+
+def browser_login(account) -> None:
+    """Log in to the portal in a browser window (Chrome, else Edge) and check it is the right account."""
+    from playwright.sync_api import Error
+
+    from vccflow.portal_login import login_and_check
+    try:
+        login_and_check(account)
+    except Error as e:
+        if "distribution 'chrome' is not found" not in str(e):
+            raise RuntimeError(str(e).splitlines()[0]) from e  # e.g. the browser window was closed
+        login_and_check(account, "msedge")
