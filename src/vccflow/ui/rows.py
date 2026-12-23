@@ -26,7 +26,8 @@ class State(Enum):
 
 
 # What the usage of an item of these lists is made of: see inventory.uses().
-USAGE = {"data-sources": ("set", "read"), "custom-configurations": ("config",)}
+DATA_SOURCES = "data-sources"
+USAGE = {DATA_SOURCES: ("set", "read"), "custom-configurations": ("config",)}
 # Lists whose items have properties: each sets a data source by its key.
 PROPERTY_LISTS = ("plans", "mappings", "destinations")
 PROPERTY = f"{texts.F_PROPERTY} "
@@ -303,6 +304,12 @@ class Workspace:
         used = found.get("uses") or {}
         return [k for k in kinds if any(n.lower() in names for n in used.get(k, ()))]
 
+    def data_source(self, name: str) -> Row | None:
+        """The data source's row in the tree, by name without letter case (as VCC matches them), once listed."""
+        lower = name.lower()
+        return next((r for r in self.container(DATA_SOURCES).children
+                     if any(it and it.name.lower() == lower for it in r.items)), None)
+
     def usage(self, row: Row, targets: list[Row] | None = None) -> list[tuple[str, str, str, State]]:
         """(where in the tree, how the left one uses it, how the right one, state), for an item of USAGE, sorted
         by where: a plan's own properties come just before its applets. targets gets the row of each, in order."""
@@ -397,13 +404,18 @@ class Workspace:
 
     # --- details ---
 
-    def details(self, row: Row) -> list[tuple[str, str, str, State]]:
-        """(setting, left, right, state) for the panel under the tree; only DIFFERENT and ONE_SIDE are marked."""
+    def details(self, row: Row, targets: list[Row | None] | None = None) -> list[tuple[str, str, str, State]]:
+        """(setting, left, right, state) for the panel under the tree; only DIFFERENT and ONE_SIDE are marked.
+        targets gets, per row, the row of the tree it names: a Set Data Source's data source (user, 2026-12-23)."""
         if row.kind == APPLET:
             entries = [self.entry(row, i) for i in (0, 1)]
             mark = row.state == State.DIFFERENT and all(entries)
-            return [(k, x, y, State(found) if mark and found else State.NEUTRAL)
-                    for k, x, y, found in settings.applet_rows(*entries)]
+            out = [(k, x, y, State(found) if mark and found else State.NEUTRAL)
+                   for k, x, y, found in settings.applet_rows(*entries)]
+            if targets is not None:
+                targets += [self.data_source(k[len(settings.SOURCE):]) if k.startswith(settings.SOURCE) else None
+                            for k, *_ in out]
+            return out
         if row.kind not in (ITEM, PLAN):
             return []
         out = []

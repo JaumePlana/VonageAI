@@ -171,11 +171,17 @@ def data_connector_form(settings: dict, nxt: dict) -> list[tuple[str, str]]:
                  ("fieldToPopulateSelectBox", ""), ("SerialisedResponseItems", _compact(items))]
     else:
         raise PortalError(f"Data Connector {provider}/{action} has not been recorded yet; it cannot be saved")
-    # The page always sends the three outcome fields, empty when nothing follows;
-    # leaving them out is refused ("Please select a valid next applet").
-    form += [(k, nxt.get(k) or "") for k in DC_NEXT_KEYS if k != "NextAppletMultipleMatch"]
-    if nxt.get("NextAppletMultipleMatch"):
-        form.append(("NextAppletMultipleMatch", nxt["NextAppletMultipleMatch"]))
+    # The page always sends the outcome fields, empty when nothing follows; leaving them out is refused ("Please
+    # select a valid next applet"). The multiple-match one (dataConnector_MultipleMatchesEmpty*.har, 2026-12-23):
+    # a Salesforce get from the form (no SOQL) retrieving one record always sends it, empty when unset (left out,
+    # "... on multiple matches scenario", FR Case into Demo29); with SOQL or "Retrieve multiple records" it is not
+    # sent. Other actions send it only when set, as recorded (dataconnector*.har).
+    crm = settings.get("CrmRetrievalViewModel") or {}
+    single = action == "GetSalesforceData" and not crm.get("UseRawSoql") and not crm.get("MaxRecords")
+    multiple = provider == "Salesforce" and action == "GetSalesforceData" and not single
+    form += [(k, nxt.get(k) or "") for k in DC_NEXT_KEYS
+             if k != "NextAppletMultipleMatch" or (provider == "Salesforce" and single)
+             or (nxt.get(k) and not multiple)]
     return form
 
 
@@ -1142,6 +1148,17 @@ class PortalClient:
 
         names = self._first_from_applets(plan_id, read)
         return None if names is None else list(names)
+
+    def salesforce_fields(self, obj: str) -> set[str]:
+        """The fields ("Object|Field") the account's Salesforce offers for an object, as the Data Connector editor
+        lists them (its DataRetriever/EditMatchObject panel, read-only). Empty: the object does not exist there."""
+        resp = self._request("POST", "DataRetriever/EditMatchObject", headers={"X-Requested-With": "XMLHttpRequest"},
+                             data={"dataProviderName": "Salesforce", "matchObject": obj, "action": "GetSalesforceData"})
+        try:
+            items = resp.json()
+        except ValueError as e:
+            raise PortalError(f"The Salesforce fields of '{obj}' could not be read") from e
+        return {i["Name"] for i in items if isinstance(i, dict) and i.get("Name")} if isinstance(items, list) else set()
 
     def list_skills(self, plan_id: str | None = None) -> list[str] | None:
         """The account's skill names, as the Skill Tagger page lists them (AllSkills).

@@ -198,8 +198,19 @@ CW_DATA_SOURCES = ("Data sources the target account lacks are made to exist by t
                    "'zz vccflow Aux Data Sources': {}")
 CW_LATER = {"skills": "The target account has no Skill Tagger yet: its skills are checked during the copy.",
             "groups": "The target account has no ACD yet: its groups are checked during the copy."}
-CW_NEW_PLAN_NOTE = ("'{}' is created with the source's name only: its other settings (reporting group, Outbound CLID, "
-                    "transfers) are not copied.")
+CW_NEW_PLAN_NOTE = "'{}' is created with the source's name only: its settings and Outbound CLID are not copied."
+CW_NEW_PLAN_SETTINGS_NOTE = "'{}' is created with the source's name and settings; its Outbound CLID is not copied."
+CW_SETTINGS = "Apply the source plan's settings: description, reporting group, tags, DTMF, agent interface, Salesforce"
+CW_SETTINGS_NEW = CW_SETTINGS + ", and its type"
+CW_SETTINGS_TIP = "The source plan's settings:\n{}"
+CW_SETTING_NAMES = {"description": "Description", "reportingGroup": "Reporting group", "tags": "Tags",
+                    "enableDtmfTransfer": "Allow DTMF transfer", "allowTransfer": "Display in agent interface",
+                    "allowScvTransfer": "Show in Salesforce", "appletRestrictionLevel": "Type"}
+CW_SUM_SETTINGS = "The source plan's settings are applied: {}"
+CW_SUM_NO_SETTINGS = "The target plan's settings are left unchanged."
+CW_SF_FIELDS = ("Data Connector '{}': the target's Salesforce lacks {} of its {} fields of {}; it is copied without "
+                "them: {}")
+CW_SF_EMPTY = "Data Connector '{}' is created empty and not saved: {}. Missing fields: {}"
 CW_INITIAL_CHANGES = "The target's initial applet changes from '{}' to '{}'."
 CW_INITIAL_NONE = "The source has no initial applet: none is set."
 CW_CREATE_COLUMNS = ["Created in the target account", "Used by"]
@@ -226,3 +237,10 @@ CW_DONE = "Copied into '{}'. Both plans are the same."
 CW_DONE_DIFFERENT = "Copied, with {} differences or problems: see the log."
 CW_FAILED = "The copy failed: {}"
 CW_CLOSE = "Close"
+CW_STEP = "{} (step {} of {})"
+CW_CLICK_TO_COPY = "Click to copy this text."
+CW_COPIED = "Copied to the clipboard."
+MENU_EDIT = "&Edit"
+COPY_RIGHT = "Copy the plan to the &right{}"
+COPY_LEFT = "Copy the plan to the &left{}"
+COPY_NO_PLAN = "no Interaction Plan of {} selected"

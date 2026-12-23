@@ -339,3 +339,31 @@ def test_an_announcer_without_announcement_is_created_and_not_saved(tmp_path, mo
     import_plan(portal, tmp_path, TARGET, "zz Claude POC", log=logs.append)
     assert ("create", "ANN A") in portal.writes and ("save", "ANN A") not in portal.writes
     assert any("'ANN A' is created empty and not saved: it has no announcement in the source" in m for m in logs)
+
+
+def _dc(name, action, **settings):
+    return {"name": name, "type": "DataRetriever", "settings": {"DataProvider": "Salesforce", "Action": action, **settings}}
+
+
+def test_salesforce_fields_the_target_lacks_are_left_out():
+    from vccflow.importer import CREATE_ONLY, check_salesforce_fields
+    offered = {"Case": {"Case|Id", "Case|CaseNumber"}, "Group": set()}
+    get = _dc("Case Lookup", "GetSalesforceData", MatchObjectName="Case",
+              ResponseItems=["Case|Id", "Case|LastAgent__c", "Case|CaseNumber"])
+    none = _dc("Only custom", "GetSalesforceData", MatchObjectName="Case", ResponseItems=["Case|X__c"])
+    match = _dc("By field", "GetSalesforceData", MatchObjectName="Case", ResponseItems=["Case|Id"],
+                CrmRetrievalViewModel={"MatchBy": "Data Source", "FieldToMatch": "Case|Y__c", "MatchDataSource": "y"})
+    no_object = _dc("Group", "GetSalesforceData", MatchObjectName="Group", ResponseItems=["Group|Id"])
+    update = _dc("Update", "UpdateSalesforceObject", MatchObjectName="Case", CrmCreationViewModel={"CrmObjectParameters": [
+        {"CrmField": "Case|Id", "DataSourceType": 0, "Value": "id"}, {"CrmField": "Case|Z__c", "DataSourceType": 0, "Value": "z"}]})
+    soql = _dc("Soql", "GetSalesforceData", CrmRetrievalViewModel={"UseRawSoql": True, "Soql": "SELECT Q__c FROM Case"})
+    applets = [get, none, match, no_object, update, soql]
+    lines = []
+    found = check_salesforce_fields(applets, lambda obj: offered[obj], lines.append)
+    assert get["settings"]["ResponseItems"] == ["Case|Id", "Case|CaseNumber"] and not get.get(CREATE_ONLY)
+    assert [p["CrmField"] for p in update["settings"]["CrmCreationViewModel"]["CrmObjectParameters"]] == ["Case|Id"]
+    assert none[CREATE_ONLY] and match[CREATE_ONLY] and no_object[CREATE_ONLY] and not soql.get(CREATE_ONLY)
+    assert [(x["applet"], x["missing"], x["fields"], bool(x["empty"])) for x in found] == [
+        ("Case Lookup", ["Case|LastAgent__c"], 3, False), ("Only custom", ["Case|X__c"], 1, True),
+        ("By field", ["Case|Y__c"], 2, True), ("Group", ["Group|Id"], 1, True), ("Update", ["Case|Z__c"], 2, False)]
+    assert any("Case Lookup" in x and "Case|LastAgent__c" in x for x in lines)

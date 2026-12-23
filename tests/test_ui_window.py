@@ -349,6 +349,7 @@ def test_usage_of_a_data_source_reads_every_plan(app, window, monkeypatch):
     window.panels[0].tree.setCurrentIndex(window.model.index_of(sources.children[0]))
     app.processEvents()
     table.setCurrentCell(1, 2)
+    table.setFocus()  # Ctrl+C copies from what has the keyboard: the tree has its own
     QTest.keySequence(table, QKeySequence.StandardKey.Copy)
     assert QApplication.clipboard().text() == "set"
     table.selectRow(1)
@@ -411,7 +412,7 @@ def test_compare_everything_and_read_again(app, window):
     window.panels[0].tree.setCurrentIndex(window.model.index_of(child(plans, "FR")))
     window.refresh()
     idle(app, window)
-    assert len(FakeAccount.calls) == before + 4  # A and B, in both accounts
+    assert len(FakeAccount.calls) == before + 8  # A and B, in both accounts, the plans (their settings), the data sources
     assert child(plans, "FR").state == State.DIFFERENT and window.current() is child(plans, "FR")
 
 
@@ -494,14 +495,20 @@ def test_copy_is_offered_only_into_an_account_that_allows_writes(app, window):
     window._need_list("plans", 0)
     idle(app, window)
     fr = plans_row(window, "FR")
-    into_test = window.tree_menu(1, fr).actions()[0]
+    into_test = window.tree_menu(1, fr).actions()[-1]
     assert into_test.text() == "&Copy to acme-test…" and into_test.isEnabled()
-    into_prod = window.tree_menu(0, fr).actions()[0]
+    assert into_test.shortcut().toString() == "Ctrl+L"
+    into_prod = window.tree_menu(0, fr).actions()[-1]
     assert into_prod.text() == "acme-prod is read-only" and not into_prod.isEnabled()
     assert window.tree_menu(1, plans_row(window, "Only test")) is None  # not in that panel
+    # The Edit menu says the same for the selected plan.
+    window.go_to(fr)
+    right, left = window.copy_actions
+    assert not right.isEnabled() and right.text() == "Copy the plan to the &right (acme-prod is read-only)"
+    assert left.isEnabled() and left.text() == "Copy the plan to the &left (acme-test)"
     window.disconnect_side(1)
     idle(app, window)
-    alone = window.tree_menu(0, plans_row(window, "FR")).actions()[0]
+    alone = window.tree_menu(0, plans_row(window, "FR")).actions()[-1]
     assert alone.text() == "Copy to the other account…" and not alone.isEnabled()
 
 
@@ -520,6 +527,7 @@ def test_copy_wizard_into_the_plan_of_the_same_name(app, window):
         target, check = wizard.pages[0], wizard.pages[1]
         assert target.target().name == "FR"  # the same name, chosen already
         assert target.keep.isChecked() and target.add.isVisible()
+        assert not target.settings.isChecked()  # an existing plan keeps its settings unless asked
         wizard.next()
         wait(app, lambda: check.report is not None)
         assert engine.calls == ["export", ("check", "acme-test/FR")]
@@ -531,13 +539,18 @@ def test_copy_wizard_into_the_plan_of_the_same_name(app, window):
         assert check.isComplete()
         wizard.next()
         seen["summary"] = wizard.summary()
+        assert wizard.pages[2].title() == "Ready to copy (step 3 of 3)"
         wizard.next()  # "Copy"
+        assert not wizard.button(wizard.WizardButton.CancelButton).isVisible()  # never stopped halfway
         wait(app, lambda: wizard.pages[3].done)
+        wizard.pages[3].state.copy()
+        assert QApplication.clipboard().text() == "Copied into 'FR'. Both plans are the same."
         wizard.accept()
 
     window.run_dialog = drive
     before = FakeAccount.calls.count(("acme-test", "plans"))
-    window.copy_plan(1, plans_row(window, "FR"))
+    window.go_to(plans_row(window, "FR"))
+    window.copy_actions[1].trigger()  # Ctrl+L: right to left, whichever panel has the keyboard
     assert engine.calls[-1] == ("run", "acme-test/FR", {"skills": {"Y"}}, "keep")
     assert "Skills created: X" in seen["summary"]
     assert "The skill Y is not created: ST created empty and not saved." in seen["summary"]
@@ -550,7 +563,8 @@ def test_copy_wizard_offers_a_new_plan_with_the_source_name(app):
     from vccflow.ui.copy_wizard import CopyWizard
 
     engine = FakeEngine({"target_applets": [], "skills": []})
-    source = Item("Only test", "s-id", raw={"interactionProperties": [{"key": "Brand", "value": "V"}]})
+    source = Item("Only test", "s-id", raw={"interactionProperties": [{"key": "Brand", "value": "V"}],
+                                             "description": "Hotline", "appletRestrictionLevel": "Advanced"})
     wizard = CopyWizard(Account(name="a", region="emea"), source, Account(name="b", region="emea"),
                         [Item("FR", "fr-id")], engine=engine)
     wizard.show()
@@ -558,9 +572,74 @@ def test_copy_wizard_offers_a_new_plan_with_the_source_name(app):
     assert target.plans.item(0).text() == "New plan 'Only test'" and target.target() is None
     assert target.apply.isChecked() and not target.add.isVisible()  # a new plan gets the source's data sources
     assert target.table.item(0, 3).text() == "V"
+    assert target.settings.isChecked() and "Type: Advanced" in target.settings.toolTip()  # a new plan gets them
     wizard.next()
+    assert wizard.job.settings == {"description": "Hotline", "appletRestrictionLevel": "Advanced"}
     wait(app, lambda: wizard.pages[1].report is not None)
     assert wizard.pages[1].isComplete() and engine.calls[-1] == ("check", None)
     wizard.next()
     assert wizard.summary()[0] == "Create the plan 'Only test' in b."
+    assert "The source plan's settings are applied: Description: Hotline; Type: Advanced" in wizard.summary()
     wizard.close()
+
+
+def test_every_row_has_copy_and_ctrl_c_copies_its_name(app, window):
+    connect(app, window)
+    window._need_list("plans", 0)
+    idle(app, window)
+    container = window.ws.container("plans")
+    menu = window.tree_menu(0, container)
+    assert [a.text() for a in menu.actions()] == ["&Copy"]
+    menu.actions()[0].trigger()
+    assert QApplication.clipboard().text() == "Interaction Plans"
+    window.go_to(plans_row(window, "Only test"))
+    window.panels[0].tree.setFocus()
+    QTest.keySequence(window.panels[0].tree, QKeySequence.StandardKey.Copy)
+    assert QApplication.clipboard().text() == "Only test"
+
+
+def test_f5_on_a_plan_reads_its_settings_again(app, window):
+    connect(app, window)
+    window._need_list("plans", 0)
+    idle(app, window)
+    window.go_to(plans_row(window, "FR"))
+    before = FakeAccount.calls.count(("acme-test", "plans"))
+    window.refresh()
+    idle(app, window)
+    assert FakeAccount.calls.count(("acme-test", "plans")) == before + 1
+    assert window.current() is not None and window.current().items[0].name == "FR"
+
+
+def test_a_set_data_source_goes_to_the_data_source_it_sets(app, window, monkeypatch):
+    load = FakeAccount.load
+    monkeypatch.setattr(FakeAccount, "load", lambda self, key: (self.calls.append((self.name, key)) or [Item("team")])
+                        if key == "data-sources" else load(self, key))
+    connect(app, window)
+    window._need_list("plans", 0)
+    idle(app, window)
+    open_(app, window, plans_row(window, "FR"))
+    applet = child(plans_row(window, "FR"), "A")
+    window.go_to(applet)
+    idle(app, window)  # the applet's settings, and the data sources to go to
+    table = window.details.table
+    r = next(r for r in range(table.rowCount()) if table.item(r, 0).text() == "Data source: Team")
+    assert table.item(r, 0).font().underline()
+    QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=table.visualItemRect(table.item(r, 0)).center())
+    app.processEvents()
+    assert window.current() is window.ws.container("data-sources").children[0]  # names match without letter case
+
+
+def test_f5_on_a_data_source_reads_the_plans_data_sources_again(app, window, monkeypatch):
+    load = FakeAccount.load
+    monkeypatch.setattr(FakeAccount, "load", lambda self, key: (self.calls.append((self.name, key)) or [Item("Team")])
+                        if key == "data-sources" else load(self, key))
+    connect(app, window)
+    for key in ("plans", "data-sources"):
+        window._need_list(key, 0)
+    idle(app, window)
+    window.go_to(window.ws.container("data-sources").children[0])
+    before = [FakeAccount.calls.count(("acme-test", k)) for k in ("plans", "data-sources", "mappings")]
+    window.refresh()
+    idle(app, window)
+    after = [FakeAccount.calls.count(("acme-test", k)) for k in ("plans", "data-sources", "mappings")]
+    assert after == [before[0] + 1, before[1] + 1, before[2]]  # the mappings had not been read: not now either

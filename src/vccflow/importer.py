@@ -494,13 +494,75 @@ def _resolve_acd_lookups(applets: list[dict], target_groups: list[dict], presenc
     return create
 
 
+def salesforce_fields_used(applet: dict) -> tuple[str | None, list[str]]:
+    """A Salesforce Data Connector's object and the fields ("Object|Field") it names: what a get retrieves and
+    matches on, what an update or create sets. Raw SOQL is not parsed (VCC does not check it on save)."""
+    s = applet.get("settings") or {}
+    if applet.get("type") != DATA_CONNECTOR or s.get("DataProvider") != "Salesforce":
+        return None, []
+    crm = s.get("CrmRetrievalViewModel") or {}
+    if s.get("Action") == "GetSalesforceData":
+        if crm.get("UseRawSoql"):
+            return None, []
+        fields = list(s.get("ResponseItems") or [])
+        if crm.get("MatchBy") == "Data Source" and crm.get("FieldToMatch"):
+            fields.append(crm["FieldToMatch"])
+    elif s.get("Action") in ("UpdateSalesforceObject", "CreateSalesforceObject"):
+        fields = [p.get("CrmField") for p in (s.get("CrmCreationViewModel") or {}).get("CrmObjectParameters") or []]
+    else:
+        return None, []
+    return s.get("MatchObjectName"), list(dict.fromkeys(f for f in fields if f))
+
+
+def check_salesforce_fields(applets: list[dict], fields_of: Callable[[str], set[str]], log: Callable[[str], None],
+                            verb: str = "is") -> list[dict]:
+    """Leave out of each Salesforce Data Connector the fields the target's Salesforce lacks (VCC refuses to save it:
+    "Please select at least one field to retrieve", FR Case into Demo29, 2026-12-23). One that keeps no field, or
+    lacks the object or the field it matches on, is created empty and not saved. Return
+    [{"applet", "object", "missing", "fields" (how many it names), "empty" (why it is not saved, or None)}] for those
+    that changed (user, 2026-12-23)."""
+    found, cache = [], {}
+    for a in applets:
+        obj, fields = salesforce_fields_used(a)
+        if not obj or a.get(CREATE_ONLY):
+            continue
+        if obj not in cache:
+            cache[obj] = fields_of(obj)
+        offered = cache[obj]
+        missing = [f for f in fields if f not in offered]
+        if not missing and offered:
+            continue
+        s = a["settings"]
+        crm = s.get("CrmRetrievalViewModel") or {}
+        if not offered:
+            a[CREATE_ONLY] = f"the Salesforce object '{obj}' does not exist in the target account"
+        elif crm.get("FieldToMatch") in missing and s.get("Action") == "GetSalesforceData":
+            a[CREATE_ONLY] = f"the field it matches on, '{crm['FieldToMatch']}', does not exist in the target's Salesforce"
+        elif s.get("Action") == "GetSalesforceData":
+            s["ResponseItems"] = [f for f in s.get("ResponseItems") or [] if f in offered]
+            if not s["ResponseItems"]:
+                a[CREATE_ONLY] = "none of the fields it retrieves exist in the target's Salesforce"
+        else:
+            model = s["CrmCreationViewModel"]
+            model["CrmObjectParameters"] = [p for p in model["CrmObjectParameters"] if p.get("CrmField") in offered]
+            if not model["CrmObjectParameters"]:
+                a[CREATE_ONLY] = "none of the fields it sets exist in the target's Salesforce"
+        found.append({"applet": a["name"], "object": obj, "missing": missing if offered else fields,
+                      "fields": len(fields), "empty": a.get(CREATE_ONLY)})
+        if not a.get(CREATE_ONLY):
+            log(f"WARNING: Data Connector '{a['name']}' {verb} copied without {count(len(missing), 'field')} the "
+                f"target's Salesforce lacks: {', '.join(missing)}")
+    return found
+
+
 def _new_report() -> dict:
     """What import_plan's checks found: the applets to copy and those left out, the target's applets, the problems
     that stop the import, the data sources made to exist, and the skills, groups and schedules to create
     ([{"key", "name", "used_by"}]; "..._later": the target has no applet to check them on yet, so they are
     checked during the import)."""
     return {"applets": [], "left_out": [], "target_applets": [], "initial": None, "problems": [], "data_sources": [],
-            "skills": [], "skills_later": False, "groups": [], "groups_later": False, "schedules": []}
+            "skills": [], "skills_later": False, "groups": [], "groups_later": False, "schedules": [],
+            "salesforce": []}
 
 
 def _skill_names(a: dict) -> list[str]:
@@ -724,6 +786,12 @@ def import_plan(
                 None, "", "None"):
             # VCC refuses it: "'Announcement type' field is required." (JPlana OmniflowBenefits, 2026-12-22)
             a[CREATE_ONLY] = "it has no announcement in the source (VCC saves an Announcer only with one)"
+    if getattr(portal, "salesforce_fields", None) and any(salesforce_fields_used(a)[0] for a in doc["applets"]):
+        try:
+            report["salesforce"] = check_salesforce_fields(doc["applets"], portal.salesforce_fields, log,
+                                                           "would be" if dry_run else "is")
+        except PortalError as e:
+            log(f"WARNING: the target's Salesforce fields could not be read ({e}); not checked")
     report["target_applets"] = [a["name"] for a in listing.get("applets", [])]
     report["applets"] = [a["name"] for a in doc["applets"]]
     report["initial"] = doc["plan"].get("initialApplet")

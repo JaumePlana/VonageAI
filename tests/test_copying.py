@@ -74,3 +74,18 @@ def test_an_existing_plan_gets_its_data_sources_after_the_applets(monkeypatch):
 def test_left_unchanged_the_plan_is_not_written(monkeypatch):
     run(monkeypatch, job("t-id"), TARGET)
     assert FakeAdmin.writes == []
+
+
+def test_the_source_plan_settings_the_type_only_for_a_new_plan():
+    plan = {"description": "d", "reportingGroup": "FR", "tags": ["x"], "enableDtmfTransfer": True,
+            "allowTransfer": False, "allowScvTransfer": True, "appletRestrictionLevel": "Advanced", "name": "FR"}
+    assert copying.plan_settings(plan, True)["appletRestrictionLevel"] == "Advanced"
+    assert "appletRestrictionLevel" not in copying.plan_settings(plan, False)
+    assert "name" not in copying.plan_settings(plan, True)
+
+
+def test_an_existing_plan_gets_the_source_settings_that_differ(monkeypatch):
+    j = job("t-id")
+    j.settings = {"description": "new", "reportingGroup": None}
+    run(monkeypatch, j)
+    assert FakeAdmin.writes == [("update", "t-id", {"description": "new"})]  # its reporting group was None already

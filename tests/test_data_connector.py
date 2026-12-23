@@ -122,3 +122,21 @@ def test_set_initial_applet_posts_the_form():
     _, kwargs = session.request.call_args
     assert session.request.call_args[0][1].endswith("InteractionArchitect/SetInitialApplet")
     assert kwargs["data"] == {"interactionPlanId": PLAN_ID, "initialApplet": "ANN Audio", "Update": "Set"}
+
+
+def test_a_salesforce_get_always_sends_the_multiple_match_applet():
+    from vccflow.portal import data_connector_form
+    settings = {"DataProvider": "Salesforce", "Action": "GetSalesforceData", "MatchObjectName": "Case",
+                "CrmRetrievalViewModel": {"MatchBy": "Data Source", "MatchDataSource": "Case(1)|ID", "FieldToMatch": "Case|Id"},
+                "ResponseItems": ["Case|Id"]}
+    form = dict(data_connector_form(settings, {"NextApplet": "CR Pause"}))  # dataConnector_MultipleMatchesEmpty.har
+    assert form["NextAppletMultipleMatch"] == "" and form["NextApplet"] == "CR Pause"
+
+
+def test_multiple_match_is_not_sent_with_soql_or_several_records():
+    from vccflow.portal import data_connector_form
+    base = {"DataProvider": "Salesforce", "Action": "GetSalesforceData", "MatchObjectName": "Case", "ResponseItems": ["Case|Id"]}
+    several = {**base, "CrmRetrievalViewModel": {"MatchBy": "CLID", "MaxRecords": 2}}
+    soql = {**base, "CrmRetrievalViewModel": {"UseRawSoql": True, "Soql": "SELECT Id FROM Case"}}
+    for settings in (several, soql):  # dataConnector_MultipleMatchesEmpty2.har
+        assert "NextAppletMultipleMatch" not in dict(data_connector_form(settings, {"NextAppletMultipleMatch": "X"}))

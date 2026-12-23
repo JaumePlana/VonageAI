@@ -26,6 +26,17 @@ Log = Callable[[str], None]
 
 # What to do with the data sources set at the plan's level (user, 2026-12-22, as for destinations).
 KEEP, ADD, APPLY = "keep", "add", "apply"
+# The plan's own settings the wizard can copy (user, 2026-12-23), as VCC Admin names them: description, reporting
+# group, tags, Allow DTMF transfer, Display in agent interface, Show in Salesforce. The plan's type (applet
+# restriction level) only when the plan is created: VCC Admin does not let it be changed afterwards.
+SETTINGS = ("description", "reportingGroup", "tags", "enableDtmfTransfer", "allowTransfer", "allowScvTransfer")
+CREATE_ONLY_SETTINGS = ("appletRestrictionLevel",)
+
+
+def plan_settings(plan: dict | None, new: bool) -> dict:
+    """The settings of plan (the plans list's entry) to copy into a new plan (new) or an existing one."""
+    keys = SETTINGS + (CREATE_ONLY_SETTINGS if new else ())
+    return {k: (plan or {}).get(k) for k in keys if k in (plan or {})}
 
 
 def properties_after(source: list[dict] | None, target: list[dict] | None, mode: str) -> list[dict]:
@@ -52,6 +63,7 @@ class Copy:
     properties: str = KEEP
     skip: dict[str, set[str]] = field(default_factory=dict)  # see importer.import_plan
     folder: Path | None = None  # the export, once made
+    settings: dict | None = None  # the source plan's settings to apply (see plan_settings); None: left as they are
 
     @property
     def new_plan(self) -> bool:
@@ -125,19 +137,33 @@ def run(job: Copy, source_properties: list[dict] | None, log: Log) -> dict:
     if new:
         wanted = properties_after(source_properties, [], job.properties)
         log(f"Creating the plan '{job.target_plan_name}' in '{job.target.name}'")
-        created = admin.create_plan(job.target_plan_name, {p["key"]: p["value"] for p in wanted})
+        props = {p["key"]: p["value"] for p in wanted}
+        created = (admin.create_plan(job.target_plan_name, props, fields=job.settings) if job.settings
+                   else admin.create_plan(job.target_plan_name, props))
         plan_id = created["id"]
         job.target_plan_id = plan_id
         if wanted:
             log(f"   with {len(wanted)} data sources at the plan's level: {', '.join(p['key'] for p in wanted)}")
+        if job.settings:
+            log(f"   with the source plan's settings: {_settings_text(job.settings)}")
     portal = PortalClient(job.target)
-    differences = _import(job, portal, plan_id, False, log)
-    if not new and job.properties != KEEP:
+    import_report: dict = {}
+    differences = _import(job, portal, plan_id, False, log, import_report)
+    if not new and (job.properties != KEEP or job.settings):
         plan = _admin_plan(admin, plan_id)
-        wanted = properties_after(source_properties, plan.get("interactionProperties"), job.properties)
-        if wanted != [dict(p) for p in plan.get("interactionProperties") or []]:
-            log(f"4. Setting the plan's data sources ({'added' if job.properties == ADD else 'applied'} from the source)")
-            admin.update_plan(plan, interactionProperties=wanted or None)
+        changes: dict = {}
+        if job.properties != KEEP:
+            wanted = properties_after(source_properties, plan.get("interactionProperties"), job.properties)
+            if wanted != [dict(p) for p in plan.get("interactionProperties") or []]:
+                log(f"4. Setting the plan's data sources ({'added' if job.properties == ADD else 'applied'} "
+                    "from the source)")
+                changes["interactionProperties"] = wanted or None
+        settings = {k: v for k, v in (job.settings or {}).items() if k in SETTINGS and plan.get(k) != v}
+        if settings:
+            log(f"4. Setting the source plan's settings: {_settings_text(settings)}")
+            changes.update(settings)
+        if changes:
+            admin.update_plan(plan, **changes)
     if differences:
         log("WARNING: the copy differs from the source:")
         for d in differences:
@@ -148,4 +174,8 @@ def run(job: Copy, source_properties: list[dict] | None, log: Log) -> dict:
                                    job.target_plan_name, plan_metadata(source_portal, job.source_plan_id, log),
                                    plan_metadata(portal, plan_id, log))
     log(compare.format_report(report))
-    return {"plan_id": plan_id, "differences": differences, "report": report}
+    return {"plan_id": plan_id, "differences": differences, "report": report, "import": import_report}
+
+
+def _settings_text(settings: dict) -> str:
+    return ", ".join(f"{k} = {v!r}" for k, v in settings.items())

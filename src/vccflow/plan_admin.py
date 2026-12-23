@@ -154,12 +154,18 @@ class PlanAdmin(ScopedApi):
         return found[0] if found else None
 
     def create_plan(self, name: str, properties: dict[str, str] | None = None,
-                    reporting_group: str | None = None, description: str | None = None) -> dict:
+                    reporting_group: str | None = None, description: str | None = None,
+                    fields: dict | None = None) -> dict:
+        """fields: more of PLAN_FIELDS to set (e.g. another plan's settings, copied)."""
         self._require_writes()
         if self.find_plan(name) is not None:
             raise PlanAdminError(f"An Interaction Plan named '{name}' already exists in '{self.account.name}'")
         body = {"name": name, **NEW_PLAN, "description": description, "reportingGroup": reporting_group,
                 "interactionProperties": [{"key": k, "value": v} for k, v in (properties or {}).items()] or None}
+        unknown = set(fields or {}) - set(PLAN_FIELDS)
+        if unknown:
+            raise PlanAdminError(f"Plan fields {', '.join(sorted(unknown))} have not been recorded")
+        body.update({k: v for k, v in (fields or {}).items() if k not in ("name", "interactionProperties")})
         return self._call("POST", f"{self.base}/{PLANS}", PLAN_WRITE, json=body).json()
 
     def update_plan(self, plan: dict, **changes) -> dict:

@@ -16,15 +16,17 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QHBox
 
 from vccflow.config import load_account, load_accounts_file
 from vccflow.portal import SessionExpired
-from vccflow.ui import inventory, texts, theme
+from vccflow.ui import inventory, settings, texts, theme
 from vccflow.ui.connection import NewConnection
 from vccflow.ui.copy_wizard import CopyWizard
 from vccflow.ui.inventory import PLANS
 from vccflow.ui.model import PairModel, PanelTree
-from vccflow.ui.rows import APPLET, CONTAINER, ITEM, PLAN, PROPERTY_LISTS, USAGE, Row, Side, State, Workspace
+from vccflow.ui.rows import APPLET, CONTAINER, DATA_SOURCES, ITEM, PLAN, PROPERTY_LISTS, USAGE, Row, Side, State, Workspace
 from vccflow.ui.worker import ALL, OPEN, SELECTED, Job, Worker
 
 ADD = object()  # the entry of the account list that adds one
+# Copying the selected plan from the left panel to the right one, and from the right to the left (user, 2026-12-23).
+COPY_KEYS = ("Ctrl+R", "Ctrl+L")
 MAX_FINDINGS = 130  # pixels; a longer list scrolls
 
 
@@ -279,6 +281,11 @@ class MainWindow(QMainWindow):
             a.setCheckable(True)
             a.setChecked(name == chosen)
             group.addAction(a)
+        edit = self.menuBar().addMenu(texts.MENU_EDIT)
+        self.copy_actions = [action(edit, texts.COPY_RIGHT.format(""), lambda: self.copy_selected(0),
+                                    QKeySequence(COPY_KEYS[0])),
+                             action(edit, texts.COPY_LEFT.format(""), lambda: self.copy_selected(1),
+                                    QKeySequence(COPY_KEYS[1]))]
         menu = self.menuBar().addMenu(texts.MENU_COMPARE)
         self.refresh_action = action(menu, texts.REFRESH, self.refresh, QKeySequence(Qt.Key.Key_F5))
         self.usage_action = action(menu, texts.READ_USAGE, self.read_for_usage, tip=texts.READ_USAGE_TIP)
@@ -304,6 +311,8 @@ class MainWindow(QMainWindow):
         for side, p in enumerate(self.panels):
             p.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             p.tree.customContextMenuRequested.connect(lambda pos, s=side: self._tree_menu(s, pos))
+            copy = QShortcut(QKeySequence.StandardKey.Copy, p.tree, context=Qt.ShortcutContext.WidgetShortcut)
+            copy.activated.connect(lambda s=side: self.copy_text(s, self.current()))
             p.choice.activated.connect(lambda _i, s=side: self.choose(s))
             p.button.clicked.connect(lambda _checked=False, s=side: self.press(s))
 
@@ -540,6 +549,8 @@ class MainWindow(QMainWindow):
             if plan.kind == PLAN and (plan.expanded or (self.everything and plan.both) or self.usage):
                 self._need_plan(plan, OPEN if plan.expanded else ALL)
         self._reselect(chosen, parent)
+        if key == DATA_SOURCES and chosen is not None and chosen.kind == APPLET:
+            self.selected(read=False)  # its data sources can be gone to now
 
     def rebuild_plan(self, plan: Row) -> None:
         chosen = self.current()
@@ -619,6 +630,7 @@ class MainWindow(QMainWindow):
             tree.scrollTo(index, QAbstractItemView.ScrollHint.PositionAtCenter)
 
     def selected(self, read: bool = True) -> None:
+        self._copy_actions()
         row = self.current()
         accounts = [s.account for s in self.ws.sides]
         if row is None or not any(self.model.there(row, i) for i in (0, 1)):
@@ -639,11 +651,15 @@ class MainWindow(QMainWindow):
                                    read_all=not busy and not self.ws.usage_complete() and any(self.workers),
                                    targets=targets)
             return
-        rows = self.ws.details(row)
+        targets = []
+        rows = self.ws.details(row, targets)
+        if any(k.startswith(settings.SOURCE) for k, *_ in rows) and not all(
+                DATA_SOURCES in s.lists or DATA_SOURCES in s.errors for s, w in zip(self.ws.sides, self.workers) if w):
+            self._need_list(DATA_SOURCES, OPEN)  # for going from a Set Data Source to its data sources
         if row.kind == APPLET and any(it and self.ws.entry(row, i) is None and self._reading_applet(row, i)
                                       for i, it in enumerate(row.items)):
             title += f" · {texts.DETAILS_READING}"
-        self.details.show_item(title, self._findings(row), accounts, rows)
+        self.details.show_item(title, self._findings(row), accounts, rows, targets=targets)
 
     def _reading_applet(self, row: Row, side: int) -> bool:
         worker = self.workers[side]
@@ -698,13 +714,26 @@ class MainWindow(QMainWindow):
                     inventory.forget_cache(s.account, it.id)
             row.expanded = True
             self.rebuild_plan(row)
+            # The plan's own settings and data sources come with the list of plans, and the account lists its
+            # data sources too (user, 2026-12-23).
+            self._reread([PLANS, DATA_SOURCES], always=[PLANS])
         else:
-            for i, s in enumerate(self.ws.sides):
-                if self.workers[i]:
-                    s.lists.pop(row.container, None)
-                    s.errors.pop(row.container, None)
-            self._need_list(row.container, SELECTED)
+            # A data source's usage also comes from the data sources of plans, mappings and destinations.
+            self._reread([row.container, *(PROPERTY_LISTS if row.container in USAGE else ())],
+                         always=[row.container])
         self.selected()
+
+    def _reread(self, keys: list[str], always: list[str]) -> None:
+        """Read these lists again: those in always, and the others if they had been read."""
+        for key in keys:
+            again = False
+            for i, s in enumerate(self.ws.sides):
+                if self.workers[i] and (key in always or key in s.lists or key in s.errors):
+                    s.lists.pop(key, None)
+                    s.errors.pop(key, None)
+                    again = True
+            if again:
+                self._need_list(key, SELECTED)
 
     def _tree_menu(self, side: int, pos: Any) -> None:
         tree = self.panels[side].tree
@@ -717,31 +746,73 @@ class MainWindow(QMainWindow):
         menu = self.tree_menu(side, row)
         if menu is not None:
             self.show_menu(menu, tree.viewport().mapToGlobal(pos))
+            menu.deleteLater()  # its actions' shortcuts must not stay next to the Edit menu's
 
     def tree_menu(self, side: int, row: Row) -> QMenu | None:
-        """The menu of a row of one panel: copying a plan into the other panel's account (user, 2026-12-22)."""
-        if row.kind != PLAN or not row.items[side]:
+        """The menu of a row of one panel: Copy (its text), and for a plan, copying it into the other panel's
+        account (user, 2026-12-22 and 23). None where the panel does not have the row."""
+        if not self.model.there(row, side):
             return None
         menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        text = menu.addAction(texts.COPY)
+        text.setShortcut(QKeySequence.StandardKey.Copy)
+        text.setShortcutVisibleInContextMenu(True)
+        text.triggered.connect(lambda _checked=False: self.copy_text(side, row))
+        if row.kind == PLAN and row.items[side]:
+            menu.addSeparator()
+            enabled, label, tip = self.copy_choice(side, row)
+            action = menu.addAction(label)
+            action.setToolTip(tip)
+            action.setEnabled(enabled)
+            action.setShortcut(QKeySequence(COPY_KEYS[side]))
+            action.setShortcutVisibleInContextMenu(True)
+            action.triggered.connect(lambda _checked=False: self.copy_plan(side, row))
+        return menu
+
+    def row_text(self, row: Row, side: int) -> str:
+        """What Copy puts on the clipboard: the item's name as the panel shows it, or the list's title."""
+        if row.kind == CONTAINER:
+            return texts.CONTAINERS[row.container]
+        it = row.items[side] or row.items[1 - side]
+        return it.label or it.name or texts.NO_NAME
+
+    def copy_text(self, side: int, row: Row | None) -> None:
+        if row is not None and self.model.there(row, side):
+            QApplication.clipboard().setText(self.row_text(row, side))
+
+    def copy_choice(self, side: int, row: Row | None) -> tuple[bool, str, str]:
+        """Whether the row's plan can be copied from this panel into the other one: (possible, the menu's text, its
+        tip). Never offered and then refused (user, 2026-12-22)."""
         other = 1 - side
         name = self.ws.sides[other].account if self.workers[other] else None
+        if row is None or row.kind != PLAN or not row.items[side]:
+            return False, texts.COPY_NO_PLAN.format(self.ws.sides[side].account or ""), ""
         if name is None:
-            action = menu.addAction(texts.COPY_NO_OTHER)
-            action.setToolTip(texts.COPY_NO_OTHER_TIP)
-            action.setEnabled(False)
-        elif not self.panels[other].accounts.get(name, {}).get("allow_portal_writes"):
-            action = menu.addAction(texts.COPY_READ_ONLY.format(name))
-            action.setToolTip(texts.COPY_READ_ONLY_TIP.format(name))
-            action.setEnabled(False)
-        elif PLANS not in self.ws.sides[other].lists:
-            action = menu.addAction(texts.COPY_NOT_READ.format(name))
-            action.setEnabled(False)
-        else:
-            action = menu.addAction(texts.COPY_TO.format(name))
-            action.setToolTip(texts.COPY_TO_TIP)
-            action.triggered.connect(lambda _checked=False: self.copy_plan(side, row))
-        menu.setToolTipsVisible(True)
-        return menu
+            return False, texts.COPY_NO_OTHER, texts.COPY_NO_OTHER_TIP
+        if not self.panels[other].accounts.get(name, {}).get("allow_portal_writes"):
+            return False, texts.COPY_READ_ONLY.format(name), texts.COPY_READ_ONLY_TIP.format(name)
+        if PLANS not in self.ws.sides[other].lists:
+            return False, texts.COPY_NOT_READ.format(name), ""
+        return True, texts.COPY_TO.format(name), texts.COPY_TO_TIP
+
+    def copy_selected(self, side: int) -> None:
+        """Ctrl+R / Ctrl+L: the selected plan of this panel into the other one, whichever panel has the keyboard."""
+        row = self.current()
+        if self.copy_choice(side, row)[0]:
+            self.copy_plan(side, row)
+
+    def _copy_actions(self) -> None:
+        """The Edit menu's copies, for the selected row: what each would do, or why it cannot."""
+        if not hasattr(self, "copy_actions"):
+            return
+        row = self.current()
+        for side, (a, label) in enumerate(zip(self.copy_actions, (texts.COPY_RIGHT, texts.COPY_LEFT))):
+            enabled, text, tip = self.copy_choice(side, row)
+            a.setEnabled(enabled)
+            why = self.ws.sides[1 - side].account if enabled else text.replace("&", "")
+            a.setText(label.format(f" ({why})"))
+            a.setStatusTip(tip)
 
     def copy_plan(self, side: int, row: Row) -> None:
         """The copy wizard for a plan of one panel into the other panel's account; the copy is read again after."""
@@ -803,6 +874,7 @@ class MainWindow(QMainWindow):
         self.all_action.setEnabled(both and not self.everything)
         self.stop_action.setEnabled(bool(busy))
         self.refresh_action.setEnabled(any(self.workers))
+        self._copy_actions()
 
     def save(self, side: int, plan: str | None = None) -> None:
         """Keep the settings read of a plan, or of every plan, for the next time."""
