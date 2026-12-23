@@ -10,7 +10,7 @@ from dotenv import find_dotenv
 from PySide6.QtCore import QEvent, QSettings, Qt, Signal
 from PySide6.QtGui import (QAction, QActionGroup, QBrush, QKeySequence, QMouseEvent, QShortcut,
                            QTextDocumentFragment)
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QHBoxLayout, QHeaderView, QLabel, QMainWindow,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QHBoxLayout, QHeaderView, QLabel, QMainWindow,
                                QMenu, QMessageBox, QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTextBrowser,
                                QVBoxLayout, QWidget)
 
@@ -18,7 +18,9 @@ from vccflow.config import load_account, load_accounts_file
 from vccflow.portal import SessionExpired
 from vccflow.ui import inventory, settings, texts, theme
 from vccflow.ui.connection import NewConnection
+from vccflow import item_copy
 from vccflow.ui.copy_wizard import CopyWizard
+from vccflow.ui.item_copy_dialog import ItemCopyDialog
 from vccflow.ui.inventory import PLANS
 from vccflow.ui.model import PairModel, PanelTree
 from vccflow.ui.rows import APPLET, CONTAINER, DATA_SOURCES, ITEM, PLAN, PROPERTY, PROPERTY_LISTS, USAGE, Row, Side, State, Workspace
@@ -26,6 +28,13 @@ from vccflow.ui.worker import ALL, OPEN, SELECTED, Job, Worker
 
 ADD = object()  # the entry of the account list that adds one
 # Copying the selected plan from the left panel to the right one, and from the right to the left (user, 2026-12-23).
+
+
+def copyable(row: Row) -> bool:
+    """A plan, skill, group or schedule: what can be copied into the other account."""
+    return row.kind == PLAN or (row.kind == ITEM and row.container in item_copy.KINDS)
+
+
 COPY_KEYS = ("Ctrl+R", "Ctrl+L")
 MAX_FINDINGS = 130  # pixels; a longer list scrolls
 
@@ -225,6 +234,7 @@ class MainWindow(QMainWindow):
         self.show_menu: Callable[[QMenu, Any], Any] = lambda menu, at: menu.exec(at)
         self.run_dialog: Callable[[Any], Any] = lambda dialog: dialog.exec()
         self.copy_engine: Any = None  # None: vccflow.copying
+        self.item_engine: Any = None  # None: vccflow.item_copy
         accounts = load_accounts_file(config)
         self.panels = [Panel(self.model, i, accounts) for i in (0, 1)]
         self.details = Details()
@@ -759,7 +769,7 @@ class MainWindow(QMainWindow):
         text.setShortcut(QKeySequence.StandardKey.Copy)
         text.setShortcutVisibleInContextMenu(True)
         text.triggered.connect(lambda _checked=False: self.copy_text(side, row))
-        if row.kind == PLAN and row.items[side]:
+        if copyable(row) and row.items[side]:
             menu.addSeparator()
             enabled, label, tip = self.copy_choice(side, row)
             action = menu.addAction(label)
@@ -767,7 +777,7 @@ class MainWindow(QMainWindow):
             action.setEnabled(enabled)
             action.setShortcut(QKeySequence(COPY_KEYS[side]))
             action.setShortcutVisibleInContextMenu(True)
-            action.triggered.connect(lambda _checked=False: self.copy_plan(side, row))
+            action.triggered.connect(lambda _checked=False: self.copy_row(side, row))
         return menu
 
     def row_text(self, row: Row, side: int) -> str:
@@ -786,13 +796,15 @@ class MainWindow(QMainWindow):
         tip). Never offered and then refused (user, 2026-12-22)."""
         other = 1 - side
         name = self.ws.sides[other].account if self.workers[other] else None
-        if row is None or row.kind != PLAN or not row.items[side]:
+        if row is None or not copyable(row) or not row.items[side]:
             return False, texts.COPY_NO_PLAN.format(self.ws.sides[side].account or ""), ""
         if name is None:
             return False, texts.COPY_NO_OTHER, texts.COPY_NO_OTHER_TIP
         if not self.panels[other].accounts.get(name, {}).get("allow_portal_writes"):
             return False, texts.COPY_READ_ONLY.format(name), texts.COPY_READ_ONLY_TIP.format(name)
-        if PLANS not in self.ws.sides[other].lists:
+        if row.container == item_copy.SKILLS and row.items[other]:
+            return False, texts.COPY_EXISTS.format(name), texts.COPY_EXISTS_TIP
+        if row.container not in self.ws.sides[other].lists:
             return False, texts.COPY_NOT_READ.format(name), ""
         return True, texts.COPY_TO.format(name), texts.COPY_TO_TIP
 
@@ -800,7 +812,44 @@ class MainWindow(QMainWindow):
         """Ctrl+R / Ctrl+L: the selected plan of this panel into the other one, whichever panel has the keyboard."""
         row = self.current()
         if self.copy_choice(side, row)[0]:
+            self.copy_row(side, row)
+
+    def copy_row(self, side: int, row: Row) -> None:
+        if row.kind == PLAN:
             self.copy_plan(side, row)
+        else:
+            self.copy_item(side, row)
+
+    def copy_item(self, side: int, row: Row) -> None:
+        """A skill, group or schedule into the other panel's account, after a confirmation (user, 2026-12-23).
+        The target is read now, so the confirmation says what the copy really does; its list is read again after."""
+        other, kind = 1 - side, row.container
+        source, target = (load_account(self.ws.sides[i].account, self.config) for i in (side, other))
+        engine = self.item_engine or item_copy
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            proposal = engine.prepare(kind, row.items[side].raw, target)
+        except Exception as e:  # shown, whatever it is
+            QApplication.restoreOverrideCursor()
+            self.show_error(target.name, str(e) or type(e).__name__)
+            return
+        QApplication.restoreOverrideCursor()
+        dialog = ItemCopyDialog(proposal, source.name, target.name, self)
+        self.run_dialog(dialog)
+        if dialog.result() != QDialog.DialogCode.Accepted or proposal.action == item_copy.NOTHING:
+            return
+        try:
+            done = engine.apply(proposal, target, dialog.choice(), dialog.own_id.text())
+        except Exception as e:
+            self.show_error(target.name, texts.IC_FAILED_TITLE + ": " + (str(e) or type(e).__name__))
+            return
+        finally:
+            if self.workers[other]:
+                self._reread([kind], always=[kind])
+        self.show_done(done)
+
+    def show_done(self, message: str) -> None:
+        QMessageBox.information(self, texts.IC_DONE_TITLE, message)
 
     def _copy_actions(self) -> None:
         """The Edit menu's copies, for the selected row: what each would do, or why it cannot."""

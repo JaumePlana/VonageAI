@@ -504,8 +504,8 @@ def test_copy_is_offered_only_into_an_account_that_allows_writes(app, window):
     # The Edit menu says the same for the selected plan.
     window.go_to(fr)
     right, left = window.copy_actions
-    assert not right.isEnabled() and right.text() == "Copy the plan to the &right (acme-prod is read-only)"
-    assert left.isEnabled() and left.text() == "Copy the plan to the &left (acme-test)"
+    assert not right.isEnabled() and right.text() == "Copy to the &right (acme-prod is read-only)"
+    assert left.isEnabled() and left.text() == "Copy to the &left (acme-test)"
     window.disconnect_side(1)
     idle(app, window)
     alone = window.tree_menu(0, plans_row(window, "FR")).actions()[-1]
@@ -687,3 +687,54 @@ def test_copy_wizard_offers_to_log_in_when_the_session_expired(app):
     wait(app, lambda: wizard.pages[1].report is not None)  # logged in, then checked again
     assert logins == ["b"] and wizard.pages[1].isComplete()
     wizard.close()
+
+
+def test_skills_groups_and_schedules_copy_after_a_confirmation(app, window):
+    from vccflow import item_copy
+
+    class Engine:
+        calls = []
+
+        def prepare(self, kind, raw, target):
+            self.calls.append(("prepare", kind, target.name))
+            return item_copy.Proposal(kind, raw["groupDisplayId"], item_copy.CONFLICT, ["Source group"],
+                                      warnings=["The ID is used"], target={"groupName": "X", "groupDisplayId": "1"},
+                                      body={}, used_ids={"1"})
+
+        def apply(self, p, target, choice, own_id):
+            self.calls.append(("apply", choice, own_id))
+            return "done"
+
+    engine = window.item_engine = Engine()
+    connect(app, window)
+    for key in ("groups", "skills"):
+        window._need_list(key, 0)
+    idle(app, window)
+    groups = window.ws.container("groups")
+    only_test = child(groups, "Only acme-test")
+    menu = window.tree_menu(0, only_test)
+    copy = menu.actions()[-1]
+    assert not copy.isEnabled() and copy.text() == "acme-prod is read-only"  # so: from the right into acme-test
+    only_prod = child(groups, "Only acme-prod")
+    assert window.tree_menu(1, only_prod).actions()[-1].isEnabled()
+    shown = {}
+
+    def drive(dialog):
+        shown["text"] = dialog.text.plain()
+        own = dialog.choices.buttons()[2]
+        own.setChecked(True)
+        assert not dialog.ok.isEnabled()  # an ID must be entered
+        dialog.own_id.setText("1")
+        assert not dialog.ok.isEnabled() and "used in the target" in dialog.error.text()
+        dialog.own_id.setText("42")
+        assert dialog.ok.isEnabled()
+        dialog.accept()
+    window.run_dialog = drive
+    done = []
+    window.show_done = done.append
+    window.go_to(only_prod)
+    window.copy_actions[1].trigger()  # Ctrl+L
+    assert engine.calls == [("prepare", "groups", "acme-test"), ("apply", "own", "42")] and done == ["done"]
+    assert "The ID is used" in shown["text"]
+    sales = child(window.ws.container("skills"), "Sales")  # both accounts have it
+    assert not window.tree_menu(1, sales).actions()[-1].isEnabled()

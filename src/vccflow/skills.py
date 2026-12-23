@@ -97,6 +97,14 @@ class GroupsClient(ScopedApi):
                           json={"groupDisplayId": display_id, "groupName": name,
                                 "groupMaxUnexpectedTime": max_unexpected, "groupMaxWrapUpTime": max_wrap_up}).json()
 
+    def update(self, group: dict, **changes) -> dict:
+        """PATCH a group as VCC Admin does (userAdminAPI.har): the whole group, with the changes."""
+        self._require_writes()
+        body = {k: group.get(k) for k in ("groupId", "groupName", "groupMaxUnexpectedTime", "groupMaxWrapUpTime",
+                                          "groupDisplayId")}
+        body.update(changes)
+        return self._call("PATCH", f"{self.base}/{group['groupId']}", WRITE_SCOPES, headers=ACCEPT_V4, json=body).json()
+
     def delete(self, group_id: str) -> None:
         self._require_writes()
         self._call("DELETE", f"{self.base}/{group_id}", WRITE_SCOPES, headers=ACCEPT_V4)

@@ -178,6 +178,15 @@ class SchedulesClient(ScopedApi):
             raise
         return next(s for s in self.list() if s.get("id") == new_id)
 
+    def update(self, schedule_id: str, body: dict) -> dict:
+        """Replace a schedule's definition (PUT, as the page saves it). Returns it as read back."""
+        self._require_writes()
+        problems = check(body)
+        if problems:
+            raise SchedulesError(f"Schedule '{body['name']}' cannot be saved: " + "; ".join(problems))
+        self._call("PUT", f"{self.base}/{schedule_id}", WRITE_SCOPES, json=body)
+        return next(s for s in self.list() if s.get("id") == schedule_id)
+
     def delete(self, name_or_id: str) -> dict:
         """Delete one schedule, given its exact name or ID. Return it as it was; check it is gone.
 
